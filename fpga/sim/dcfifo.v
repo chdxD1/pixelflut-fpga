@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Behavioural stand-in for Altera's dcfifo (show-ahead mode only) for iverilog simulations.
-module dcfifo #(parameter lpm_width = 8, lpm_numwords = 16, lpm_widthu = 4, lpm_showahead = "ON", add_ram_output_register = "OFF", intended_device_family = "",
+module dcfifo #(parameter lpm_width = 8, lpm_numwords = 16, lpm_widthu = 4, lpm_showahead = "ON", lpm_hint = "", add_ram_output_register = "OFF", intended_device_family = "",
                 overflow_checking = "ON", underflow_checking = "ON", rdsync_delaypipe = 4, wrsync_delaypipe = 4, use_eab = "ON")
     (input wire [lpm_width-1:0] data, input wire wrreq, wrclk, rdreq, rdclk, aclr,
      output wire [lpm_width-1:0] q, output wire rdempty, wrfull, rdfull, wrempty, output wire [lpm_widthu-1:0] rdusedw, wrusedw, output wire [1:0] eccstatus);

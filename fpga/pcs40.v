@@ -344,7 +344,7 @@ module pcs_rx_align (
     wire         locked = &llock;
     genvar i;
     generate for (i = 0; i < 4; i = i + 1) begin : f
-        dcfifo #(.lpm_width(69), .lpm_numwords(64), .lpm_widthu(6), .lpm_showahead("ON"), .intended_device_family("Arria 10"),
+        dcfifo #(.lpm_width(69), .lpm_numwords(64), .lpm_widthu(6), .lpm_showahead("ON"), .intended_device_family("Arria 10"), .lpm_hint("RAM_BLOCK_TYPE=MLAB"),
                  .overflow_checking("ON"), .underflow_checking("ON"), .rdsync_delaypipe(4), .wrsync_delaypipe(4), .use_eab("ON"))
         fifo (.data({lam[i], lamlane[2*i +: 2], lblk[66*i +: 66]}), .wrreq(lval[i] && llock[i]), .wrclk(lclk[i]),
               .rdreq(rd[i]), .rdclk(clk), .q(q[i]), .rdempty(empty[i]), .wrfull(full[i]),

@@ -53,7 +53,7 @@ module pxtx (
     reg          pop = 1'b0;
     reg  [31:0]  c_drop = 32'd0, c_sent = 32'd0;
     always @(posedge wclk) if (rq_v && wfull) c_drop <= c_drop + 32'd1;
-    dcfifo #(.lpm_width(338), .lpm_numwords(16), .lpm_widthu(4), .lpm_showahead("ON"), .intended_device_family("Arria 10"),
+    dcfifo #(.lpm_width(338), .lpm_numwords(16), .lpm_widthu(4), .lpm_showahead("ON"), .intended_device_family("Arria 10"), .lpm_hint("RAM_BLOCK_TYPE=MLAB"),
              .overflow_checking("ON"), .underflow_checking("ON"), .rdsync_delaypipe(4), .wrsync_delaypipe(4), .use_eab("ON"))
     f (.data({rq_kind, rq_dmac, rq_spa, rq_src6, rq_tgt6}), .wrreq(rq_v && !wfull), .wrclk(wclk), .rdreq(pop), .rdclk(clk), .q(q),
        .rdempty(rempty), .wrfull(wfull), .aclr(arst), .eccstatus(), .rdfull(), .rdusedw(), .wrempty(), .wrusedw());

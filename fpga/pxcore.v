@@ -86,7 +86,7 @@ module pxcore #(
     wire         tiv, tisop, tieop, tierr, tirdy;    // TCP frames, tclk side
     wire [5:0]   tilb;
     wire [255:0] tid;
-    fw_fifo #(.DEPTH(8192)) trx (.wclk(rclk), .wclr(lclr), .arst(link_down), .iv(fv && tf_keep), .isop(fsop), .ieop(feop), .ierr(ferr), .ilb(flb), .id(fd),
+    fw_fifo #(.DEPTH(4096)) trx (.wclk(rclk), .wclr(lclr), .arst(link_down), .iv(fv && tf_keep), .isop(fsop), .ieop(feop), .ierr(ferr), .ilb(flb), .id(fd),
                                  .idesc(199'd0), .n_in(tr_in), .n_drop(tr_drop), .n_level(tr_lvl),
                                  .rclk(tclk), .rclr(lclr), .ov(tiv), .osop(tisop), .oeop(tieop), .oerr(tierr), .olb(tilb), .od(tid), .odesc(),
                                  .ordy(tirdy), .n_out(tr_out), .dbg());
@@ -97,14 +97,18 @@ module pxcore #(
     wire         tov, tosop, toeop;                  // TCP engine output (one word per pulse)
     wire [5:0]   tolb;
     wire [255:0] tod;
+    wire         rd_req, rd_v;                       // canvas read-back for "PX x y"
+    wire [15:0]  rd_x, rd_y;
+    wire [23:0]  rd_rgb;
     wire         bpx_v;                              // pixels from TCP
     wire [15:0]  bpx_x, bpx_y;
     wire [23:0]  bpx_rgb;
-    tcpeng #(.NCONN(NCONN)) tcp (.clk(tclk), .clr(pclr), .en(tcp_en), .my_mac(my_mac), .my_ip4(ip4), .my_ip6(my_ip6), .port(port_r[15:0]),
+    tcpeng #(.NCONN(NCONN), .WIN(16'd4096)) tcp (.clk(tclk), .clr(pclr), .en(tcp_en), .my_mac(my_mac), .my_ip4(ip4), .my_ip6(my_ip6), .port(port_r[15:0]),
                              .width(width), .height(height),
                              .iv(tiv), .isop(tisop), .ieop(tieop), .ierr(tierr), .ilb(tilb), .id(tid), .irdy(tirdy),
                              .ov(tov), .osop(tosop), .oeop(toeop), .olb(tolb), .od(tod),
                              .px_v(bpx_v), .px_x(bpx_x), .px_y(bpx_y), .px_rgb(bpx_rgb),
+                             .rd_req(rd_req), .rd_x(rd_x), .rd_y(rd_y), .rd_v(rd_v), .rd_rgb(rd_rgb),
                              .n_syn(c_syn), .n_px(c_tpx), .n_bytes(c_tbytes));
     // the engine builds its frames slowly: store and forward so tx_mac gets them without gaps
     wire         sv0, ssop0, seop0, serr0, srdy0;
@@ -165,6 +169,10 @@ module pxcore #(
     wire [15:0]  a_x = tg_v ? tg_x : apx_x, a_y = tg_v ? tg_y : apx_y;
     wire [23:0]  a_rgb = tg_v ? tg_rgb : apx_rgb;
     wire [31:0]  n_frames;
+    wire         ri_v;                               // read-back position inside the canvas
+    wire [20:0]  ri_idx;
+    px_idx pr (.clk(tclk), .clr(pclr), .en(1'b1), .width(width), .height(height), .px_v(rd_req), .px_x(rd_x), .px_y(rd_y), .px_rgb(24'd0),
+               .o_v(ri_v), .o_idx(ri_idx), .o_rgb(), .n_oob());
     generate if (CANVAS) begin : be_canvas
         // canvas in block RAM on the card, scanned out to the host (canvas.v): line rate for any pixel order
         wire         ai_v, bq_v, bq_pop;
@@ -177,7 +185,7 @@ module pxcore #(
                   .rclk(rclk), .arst(link_down), .q_v(bq_v), .q_idx(bq_idx), .q_rgb(bq_rgb), .q_pop(bq_pop), .n_drop(c_bdrop), .n_oob(c_boob));
         canvas cv (.wclk(rclk), .pclr(pclr), .clear(canvas_clr), .a_v(ai_v), .a_idx(ai_idx), .a_rgb(ai_rgb),
                    .b_v(bq_v), .b_idx(bq_idx), .b_rgb(bq_rgb), .b_pop(bq_pop),
-                   .sclk(tclk), .arst(xcvr_reset), .clk(coreclk), .on(fb_on), .tbl_lo(dma_lo), .tbl_hi(dma_hi), .tbl_set(dma_set[4:0]),
+                   .sclk(tclk), .arst(xcvr_reset), .rb_req(ri_v && ri_idx < 21'd2073600), .rb_idx(ri_idx), .rb_v(rd_v), .rb_rgb(rd_rgb), .clk(coreclk), .on(fb_on), .tbl_lo(dma_lo), .tbl_hi(dma_hi), .tbl_set(dma_set[4:0]),
                    .m_address(m_address), .m_burstcount(m_burstcount), .m_writedata(m_writedata), .m_byteenable(m_byteenable),
                    .m_write(m_write), .m_waitrequest(m_waitrequest), .n_pixels(c_pixels), .n_bursts(c_bursts), .n_frames(n_frames));
         assign c_adrop = 32'd0;
@@ -198,6 +206,8 @@ module pxcore #(
                  .m_address(m_address), .m_burstcount(bc), .m_writedata(m_writedata), .m_byteenable(m_byteenable),
                  .m_write(m_write), .m_waitrequest(m_waitrequest), .n_bursts(c_bursts), .n_pixels(c_pixels), .dbg(fb_dbg));
         assign m_burstcount = {3'd0, bc};
+        assign rd_v = ri_v;                             // no canvas to read: every pixel reads black
+        assign rd_rgb = 24'd0;
         assign n_frames = 32'd0;
     end endgenerate
 endmodule

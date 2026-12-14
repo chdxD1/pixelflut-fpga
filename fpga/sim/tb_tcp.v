@@ -15,11 +15,16 @@ module tb_tcp;
     wire [15:0]  px_x, px_y;
     wire [23:0]  px_rgb;
     wire [31:0]  n_syn, n_px, n_bytes;
+    // canvas model: a read inside 1920 x 1080 is answered five clocks later with the colour {x, y, 0x5A}
+    wire         rd_req;
+    wire [15:0]  rd_x, rd_y;
+    reg  [4:0]   rdp = 0;
+    always @(posedge clk) rdp <= {rdp[3:0], rd_req && rd_x < 1920 && rd_y < 1080};
     tcpeng dut (.clk(clk), .clr(1'b0), .en(1'b1), .my_mac(48'h02CA7A000002), .my_ip4({8'd10, 8'd0, 8'd0, 8'd1}),
                 .my_ip6(128'h2001_0db8_0000_0000_0000_0000_0000_0001), .port(16'd1234), .width(16'd1920), .height(16'd1080),
                 .iv(iv), .isop(isop), .ieop(ieop), .ierr(ierr), .ilb(ilb), .id(id), .irdy(irdy),
                 .ov(ov), .osop(osop), .oeop(oeop), .olb(olb), .od(od),
-                .px_v(px_v), .px_x(px_x), .px_y(px_y), .px_rgb(px_rgb), .n_syn(n_syn), .n_px(n_px), .n_bytes(n_bytes));
+                .px_v(px_v), .px_x(px_x), .px_y(px_y), .px_rgb(px_rgb), .rd_req(rd_req), .rd_x(rd_x), .rd_y(rd_y), .rd_v(rdp[4]), .rd_rgb({rd_x[7:0], rd_y[7:0], 8'h5A}), .n_syn(n_syn), .n_px(n_px), .n_bytes(n_bytes));
     integer fi, fo, r, len, err, pos, m, k, b;
     reg [7:0] fr [0:2047];
     always @(posedge clk) begin

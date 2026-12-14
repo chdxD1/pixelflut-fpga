@@ -5,80 +5,91 @@
 // This is the back end that holds the 40G line rate for any pixel order: a pixel costs one RAM write in the receive
 // clock (161 M pixels/s, more than the 59.5 M minimum-size frames per second of the link), the last write to a
 // position wins, and the PCIe link only carries the scan-out: the whole canvas, over and over, in 256-byte writes
-// (about 77 frames per second, 640 MB/s, independent of the pixel traffic).
+// (about 77 passes per second, 640 MB/s, independent of the pixel traffic).
 //
 // Position in the datapath:
 //   pxrx / test generator --px_idx--> A --+
-//   tcpeng --px_in (FIFO into rclk)--> B --+--> write port --> canvas_ram (2^21 pixels x 20 bit)
+//   tcpeng --px_in (FIFO into rclk)--> B --+--> write port --> canvas_ram (1920 x 1080 pixels x 24 bit)
 //   clear sweep ---------------------------+                        |  read port (tclk), one pixel per clock
-//                                                    4 pixels -> 128-bit word -> [dual-clock FIFO] -> bursts of 16
-//                                                    words on hip.txs (coreclk) -> host framebuffer
+//                                tcpeng "PX x y" --> read-back (takes one read cycle from the scan) --> colour
+//                                scan: 4 pixels -> 128-bit word -> [dual-clock FIFO] -> bursts of 16 words on
+//                                hip.txs (coreclk) -> host framebuffer
 //
-// Pixel format in the RAM: {R[7:1], G[7:1], B[7:2]} (20 bits: one M20K per 1024 pixels, 2048 M20Ks = 75 % of the
-// device). The scan-out expands to the host's B, G, R, 0 bytes by repeating the top bits.
-// The scan covers all 2^21 words of the 8 MiB host framebuffer, whatever the configured canvas size (a pixel's
-// word number is x + y * width in both). The first word of a pass carries a start flag through the FIFO, so the
-// two sides cannot lose step.
+// The RAM holds 2073600 pixels of 24 bits, {R, G, B}, addressed by the pixel's word number x + y * width. 24 bits
+// match no M20K word width, and an M20K has too few byte-enable lanes to share words between pixels, so the pixel
+// is split over two RAMs with the same address: 20 bits in 1024 x 20 blocks and 4 bits in 8192 x 2 blocks
+// (2025 + 508 M20Ks, almost all the device has).
+// The scan-out expands a pixel to the host's B, G, R, 0 bytes. The first word of a pass carries a start flag
+// through the FIFO, so the two sides cannot lose step. A read-back may return the colour from before a write that
+// is still in the pipeline.
 // =====================================================================================================================
 
 // ---------------------------------------------------------------------------------------------------------------------
-// canvas_ram - 2^21 x 20 bit simple dual-port RAM, dual clock: 64 altsyncram blocks of 32768 words (32 M20Ks each)
-// with registered fan-out on both sides and a two-stage output multiplexer.
+// canvas_ram - 2073600 x 24 bit simple dual-port RAM, dual clock: 64 blocks of 32768 pixels (the last one holds
+// 9216), each a 20-bit and a 4-bit altsyncram, with registered fan-out on both sides and a two-stage output
+// multiplexer.
 //
 //   write: common register -> register per block -> RAM (registered inputs)
 //   read:  common register -> address register per block -> RAM (registered address and output) -> register per
 //          block -> 8:1 -> 8:1                                           (7 clocks from re to rv)
 // ---------------------------------------------------------------------------------------------------------------------
-module canvas_ram (
+module canvas_ram #(parameter TW = 2) (
     input  wire        wclk,
     input  wire        we,
     input  wire [20:0] wa,
-    input  wire [19:0] wd,
+    input  wire [23:0] wd,
     input  wire        rclk,
     input  wire        re,                      // a read: ra and rtag are valid
     input  wire [20:0] ra,
-    input  wire        rtag,                    // travels with the read
+    input  wire [TW-1:0] rtag,                  // travels with the read
     output reg         rv = 1'b0,               // the read's data
-    output reg  [19:0] rd = 20'd0,
-    output reg         rtago = 1'b0
+    output reg  [23:0] rd = 24'd0,
+    output reg  [TW-1:0] rtago = 0
 );
+    localparam NB = 64;                         // blocks
+    localparam LAST = 9216;                     // pixels in the last block (2073600 - 63 * 32768)
     // write side: common stage
     reg         we1 = 1'b0;
     reg  [20:0] wa1 = 21'd0;
-    reg  [19:0] wd1 = 20'd0;
+    reg  [23:0] wd1 = 24'd0;
     always @(posedge wclk) begin
         we1 <= we;
         wa1 <= wa;
         wd1 <= wd;
     end
     // read side: valid / tag / block select travel along the data
-    reg  [5:0]  vp = 6'd0, tp = 6'd0;           // stages 1..6
+    reg  [5:0]  vp = 6'd0;                      // stages 1..6
+    reg  [TW-1:0] tp [0:5];
     reg  [20:0] ra1 = 21'd0;
     reg  [5:0]  s2 = 6'd0, s3 = 6'd0, s4 = 6'd0, s5 = 6'd0;
     reg  [2:0]  s6 = 3'd0;
-    wire [64*20-1:0] q5;                        // per-block output registers
-    reg  [8*20-1:0]  g6 = 160'd0;               // first multiplexer stage
+    wire [NB*24-1:0] q5;                        // per-block output registers
+    reg  [8*24-1:0]  g6 = 192'd0;               // first multiplexer stage
     integer     k;
+    initial for (k = 0; k < 6; k = k + 1) tp[k] = 0;
     always @(posedge rclk) begin
         vp <= {vp[4:0], re};
-        tp <= {tp[4:0], rtag};
+        tp[0] <= rtag;
+        for (k = 1; k < 6; k = k + 1) tp[k] <= tp[k-1];
         ra1 <= ra;
         s2 <= ra1[20:15];
         s3 <= s2;
         s4 <= s3;
         s5 <= s4;
         s6 <= s5[5:3];
-        for (k = 0; k < 8; k = k + 1) g6[20*k +: 20] <= q5[20*(8*k + s5[2:0]) +: 20];
+        for (k = 0; k < 8; k = k + 1) g6[24*k +: 24] <= q5[24*(8*k + s5[2:0]) +: 24];
         rv <= vp[5];
         rtago <= tp[5];
-        rd <= g6[20*s6 +: 20];
+        rd <= g6[24*s6 +: 24];
     end
     genvar b;
-    generate for (b = 0; b < 64; b = b + 1) begin : blk
+    generate for (b = 0; b < NB; b = b + 1) begin : blk
+        localparam NW = (b == NB - 1) ? LAST : 32768;
+        localparam AW = (b == NB - 1) ? 14 : 15;       // address bits of this block
         reg         we2 = 1'b0;
         reg  [14:0] wa2 = 15'd0, ra2 = 15'd0;
-        reg  [19:0] wd2 = 20'd0, q5r = 20'd0;
-        wire [19:0] q4;
+        reg  [23:0] wd2 = 24'd0, q5r = 24'd0;
+        wire [23:0] q4;
         always @(posedge wclk) begin
             we2 <= we1 && (wa1[20:15] == b);
             wa2 <= wa1[14:0];
@@ -88,19 +99,26 @@ module canvas_ram (
             ra2 <= ra1[14:0];
             q5r <= q4;
         end
-        altsyncram #(.operation_mode("DUAL_PORT"), .width_a(20), .widthad_a(15), .numwords_a(32768), .width_b(20), .widthad_b(15), .numwords_b(32768),
+        // low 20 bits: 1024 x 20 mode (32 M20Ks per full block)
+        altsyncram #(.operation_mode("DUAL_PORT"), .width_a(20), .widthad_a(AW), .numwords_a(NW), .width_b(20), .widthad_b(AW), .numwords_b(NW),
                      .address_reg_b("CLOCK1"), .outdata_reg_b("CLOCK1"), .ram_block_type("M20K"), .intended_device_family("Arria 10"),
-                     .read_during_write_mode_mixed_ports("DONT_CARE"), .power_up_uninitialized("FALSE"), .lpm_type("altsyncram"),
-                     .maximum_depth(1024))    // 32 M20Ks in 1024 x 20 mode per block (the default would trade 8 more for less multiplexing)
-        m (.clock0(wclk), .wren_a(we2), .address_a(wa2), .data_a(wd2), .clock1(rclk), .address_b(ra2), .q_b(q4),
-           .aclr0(1'b0), .aclr1(1'b0), .addressstall_a(1'b0), .addressstall_b(1'b0), .byteena_a(1'b1), .byteena_b(1'b1), .clocken0(1'b1), .clocken1(1'b1),
-           .clocken2(1'b1), .clocken3(1'b1), .data_b({20{1'b1}}), .eccstatus(), .q_a(), .rden_a(1'b1), .rden_b(1'b1), .wren_b(1'b0));
-        assign q5[20*b +: 20] = q5r;
+                     .read_during_write_mode_mixed_ports("DONT_CARE"), .power_up_uninitialized("FALSE"), .lpm_type("altsyncram"), .maximum_depth(1024))
+        lo (.clock0(wclk), .wren_a(we2), .address_a(wa2[AW-1:0]), .data_a(wd2[19:0]), .clock1(rclk), .address_b(ra2[AW-1:0]), .q_b(q4[19:0]),
+            .aclr0(1'b0), .aclr1(1'b0), .addressstall_a(1'b0), .addressstall_b(1'b0), .byteena_a(1'b1), .byteena_b(1'b1), .clocken0(1'b1), .clocken1(1'b1),
+            .clocken2(1'b1), .clocken3(1'b1), .data_b({20{1'b1}}), .eccstatus(), .q_a(), .rden_a(1'b1), .rden_b(1'b1), .wren_b(1'b0));
+        // high 4 bits: 8192 x 2 mode (8 M20Ks per full block)
+        altsyncram #(.operation_mode("DUAL_PORT"), .width_a(4), .widthad_a(AW), .numwords_a(NW), .width_b(4), .widthad_b(AW), .numwords_b(NW),
+                     .address_reg_b("CLOCK1"), .outdata_reg_b("CLOCK1"), .ram_block_type("M20K"), .intended_device_family("Arria 10"),
+                     .read_during_write_mode_mixed_ports("DONT_CARE"), .power_up_uninitialized("FALSE"), .lpm_type("altsyncram"), .maximum_depth(8192))
+        hi (.clock0(wclk), .wren_a(we2), .address_a(wa2[AW-1:0]), .data_a(wd2[23:20]), .clock1(rclk), .address_b(ra2[AW-1:0]), .q_b(q4[23:20]),
+            .aclr0(1'b0), .aclr1(1'b0), .addressstall_a(1'b0), .addressstall_b(1'b0), .byteena_a(1'b1), .byteena_b(1'b1), .clocken0(1'b1), .clocken1(1'b1),
+            .clocken2(1'b1), .clocken3(1'b1), .data_b({4{1'b1}}), .eccstatus(), .q_a(), .rden_a(1'b1), .rden_b(1'b1), .wren_b(1'b0));
+        assign q5[24*b +: 24] = q5r;
     end endgenerate
 endmodule
 
 // ---------------------------------------------------------------------------------------------------------------------
-// canvas - write port arbitration, clear sweep, scan-out
+// canvas - write port arbitration, clear sweep, scan-out, read-back
 // ---------------------------------------------------------------------------------------------------------------------
 module canvas (
     // write side (receive clock)
@@ -117,6 +135,10 @@ module canvas (
     // scan side (transmit clock)
     input  wire         sclk,
     input  wire         arst,                   // FIFO clear (level)
+    input  wire         rb_req,                 // read-back: one-cycle pulse with the word number (one request at a time)
+    input  wire [20:0]  rb_idx,
+    output reg          rb_v = 1'b0,            // its answer, 9 clocks later
+    output reg  [23:0]  rb_rgb = 24'd0,
     // PCIe side (application clock)
     input  wire         clk,
     input  wire         on,                     // write into the host framebuffer (driver's table valid and writer enabled)
@@ -130,6 +152,8 @@ module canvas (
     input  wire         m_waitrequest,
     output wire [31:0]  n_pixels, n_bursts, n_frames    // pixels written into the canvas, PCIe bursts, completed passes
 );
+    localparam [20:0] NPIX = 21'd2073600;       // pixels the canvas holds
+
     // ------------------------------------------------------------------
     // write port: clear sweep > A > B
     // ------------------------------------------------------------------
@@ -138,10 +162,11 @@ module canvas (
     reg  [20:0] clr_a = 21'd0;
     reg         we = 1'b0;
     reg  [20:0] wa = 21'd0;
-    reg  [19:0] wd = 20'd0;
+    reg  [23:0] wd = 24'd0;
     reg  [31:0] c_pixels = 32'd0;
-    function [19:0] pack; input [23:0] c; begin pack = {c[23:17], c[15:9], c[7:2]}; end endfunction
-    assign b_pop = b_v && !a_v && !clearing;
+    wire        w_a = a_v && (a_idx < NPIX);
+    wire        w_b = b_v && !a_v && !clearing;
+    assign b_pop = w_b;
     always @(posedge wclk) begin
         sclear <= {sclear[1:0], clear};
         sclr_w <= {sclr_w[1:0], pclr};
@@ -151,38 +176,50 @@ module canvas (
         end
         else if (clearing) begin
             clr_a <= clr_a + 21'd1;
-            if (&clr_a) clearing <= 1'b0;
+            if (clr_a == NPIX - 21'd1) clearing <= 1'b0;
         end
-        we <= clearing || a_v || b_v;
+        we <= clearing || w_a || (w_b && b_idx < NPIX);
         wa <= clearing ? clr_a : a_v ? a_idx : b_idx;
-        wd <= clearing ? 20'd0 : pack(a_v ? a_rgb : b_rgb);
-        if (!clearing && (a_v || b_v)) c_pixels <= c_pixels + 32'd1;
+        wd <= clearing ? 24'd0 : a_v ? a_rgb : b_rgb;
+        if (!clearing && (w_a || (w_b && b_idx < NPIX))) c_pixels <= c_pixels + 32'd1;
         if (sclr_w[2] ^ sclr_w[1]) c_pixels <= 32'd0;
     end
 
     // ------------------------------------------------------------------
-    // scan-out, read side: one pixel per clock while the FIFO has room, four pixels per FIFO word
+    // read port (sclk): the scan reads one pixel per clock while the FIFO has room; a read-back takes one cycle
     // ------------------------------------------------------------------
-    wire        rv, rtag;
-    wire [19:0] rd;
-    reg  [20:0] ridx = 21'd0;
+    wire        rv;
+    wire [1:0]  rtag;                           // {read-back, first pixel of a pass}
+    wire [23:0] rd;
+    reg  [20:0] ridx = 21'd0;                   // pixel the scan reads next
     wire [8:0]  wused;
     reg         room = 1'b0;                    // registered: a few reads are in flight, 64 words of margin
-    wire        re = room;
-    always @(posedge sclk) begin
-        room <= (wused < 9'd448);
-        if (re) ridx <= ridx + 21'd1;
-    end
-    canvas_ram ram (.wclk(wclk), .we(we), .wa(wa), .wd(wd), .rclk(sclk), .re(re), .ra(ridx), .rtag(ridx == 21'd0), .rv(rv), .rd(rd), .rtago(rtag));
-    wire [31:0] px = {8'h00, rd[19:13], rd[19], rd[12:6], rd[12], rd[5:0], rd[5:4]};       // bytes B, G, R, 0
+    reg         pend = 1'b0;                    // a read-back is waiting for its cycle
+    reg  [20:0] pidx = 21'd0;
+    wire        scan_re = room && !pend;
+    canvas_ram #(.TW(2)) ram (.wclk(wclk), .we(we), .wa(wa), .wd(wd), .rclk(sclk), .re(scan_re || pend), .ra(pend ? pidx : ridx),
+                              .rtag(pend ? 2'b10 : {1'b0, ridx == 21'd0}), .rv(rv), .rd(rd), .rtago(rtag));
+    wire [31:0] px = {8'h00, rd};               // bytes B, G, R, 0
+    wire        sv = rv && !rtag[1];            // a scan pixel
     reg  [95:0] acc = 96'd0;
     reg  [1:0]  an = 2'd0;
     reg         asof = 1'b0, fw = 1'b0;
     reg  [128:0] fd = 129'd0;
     always @(posedge sclk) begin
+        room <= (wused < 9'd448);
+        if (scan_re) ridx <= (ridx == NPIX - 21'd1) ? 21'd0 : ridx + 21'd1;
+        // read-back
+        if (rb_req) begin
+            pend <= 1'b1;
+            pidx <= rb_idx;
+        end
+        else pend <= 1'b0;                      // the pending read was issued this cycle
+        rb_v <= rv && rtag[1];
+        if (rv && rtag[1]) rb_rgb <= rd;
+        // four pixels per FIFO word
         fw <= 1'b0;
-        if (rv) begin
-            if (rtag) begin                     // first pixel of a pass: restart the word
+        if (sv) begin
+            if (rtag[0]) begin                  // first pixel of a pass: restart the word
                 acc[31:0] <= px;
                 an <= 2'd1;
                 asof <= 1'b1;

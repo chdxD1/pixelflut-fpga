@@ -15,8 +15,8 @@
 //
 // Commands (one per line, "\n" terminated, "\r" ignored):
 //   PX <x> <y> <rrggbb>     set a pixel          PX <x> <y> <rrggbbaa>   the same, skipped when aa = 00
-//   PX <x> <y> <gg>         set a grey pixel     PX <x> <y>              -> "PX <x> <y> 000000" (the framebuffer is
-//   SIZE                    -> "SIZE <w> <h>"                               in host memory, the card cannot read it)
+//   PX <x> <y> <gg>         set a grey pixel     PX <x> <y>              -> "PX <x> <y> <rrggbb>" read from the canvas
+//   SIZE                    -> "SIZE <w> <h>"                               (no answer outside the canvas)
 //   HELP                    -> a short text
 // A segment's responses are collected in a 256-byte buffer and sent with its ACK; responses beyond that are dropped.
 //
@@ -58,6 +58,11 @@ module tcpeng #(
     output reg          px_v = 1'b0,
     output reg  [15:0]  px_x = 16'd0, px_y = 16'd0,
     output reg  [23:0]  px_rgb = 24'd0,
+    // canvas read-back: a request, answered within a few clocks (never, for a position outside the canvas)
+    output reg          rd_req = 1'b0,
+    output reg  [15:0]  rd_x = 16'd0, rd_y = 16'd0,
+    input  wire         rd_v,
+    input  wire [23:0]  rd_rgb,
     output wire [31:0]  n_syn, n_px, n_bytes    // connections opened, pixels set, payload bytes parsed
 );
     localparam LW = $clog2(NCONN);
@@ -73,14 +78,15 @@ module tcpeng #(
     function [15:0]  fold; input [23:0] v; reg [16:0] f; begin f = {1'b0, v[15:0]} + {9'd0, v[23:16]}; fold = f[15:0] + {15'd0, f[16]}; end endfunction
 
     // ------------------------------------------------------------------
-    // response templates: 0x01 / 0x02 are replaced by the decimal values A / B, 0x00 ends a template
+    // response templates: 0x01 / 0x02 are replaced by the decimal values A / B, 0x03 by the colour C as six hex
+    // digits, 0x00 ends a template
     // ------------------------------------------------------------------
     localparam        TL = 128;
-    localparam [8*TL-1:0] TROM = {"PX ", 8'h01, " ", 8'h02, " 000000\n", 8'h00,                     // 0: 15 bytes
-                                  "SIZE ", 8'h01, " ", 8'h02, "\n", 8'h00,                          // 15: 10 bytes
-                                  "PX x y rrggbb[aa]: set a pixel\nPX x y: 000000 (write-only canvas)\nSIZE: canvas size\n", 8'h00,
-                                  {(TL - 15 - 10 - 85){8'h00}}};
-    localparam [6:0]  T_PX = 7'd0, T_SIZE = 7'd15, T_HELP = 7'd25;
+    localparam [8*TL-1:0] TROM = {"PX ", 8'h01, " ", 8'h02, " ", 8'h03, "\n", 8'h00,              // 0: 10 bytes
+                                  "SIZE ", 8'h01, " ", 8'h02, "\n", 8'h00,                          // 10: 10 bytes
+                                  "PX x y rrggbb[aa]: set a pixel\nPX x y: get a pixel\nSIZE: canvas size\n", 8'h00,    // 20: 70 bytes
+                                  {(TL - 10 - 10 - 70){8'h00}}};
+    localparam [6:0]  T_PX = 7'd0, T_SIZE = 7'd10, T_HELP = 7'd20;
     function [7:0] trom; input [6:0] a; begin trom = TROM[8*(TL-1-a) +: 8]; end endfunction
 
     // ------------------------------------------------------------------
@@ -148,8 +154,10 @@ module tcpeng #(
     reg  [7:0]   rb [0:255];
     reg  [8:0]   rlen = 9'd0;
     reg  [23:0]  psum = 24'd0;                   // one's complement sum of the response bytes
-    localparam [1:0] E_IDLE = 2'd0, E_CHAR = 2'd1, E_BCD = 2'd2, E_DIG = 2'd3;
-    reg  [1:0]   es = E_IDLE;
+    localparam [2:0] E_IDLE = 3'd0, E_CHAR = 3'd1, E_BCD = 3'd2, E_DIG = 3'd3, E_RDW = 3'd4, E_HEX = 3'd5;
+    reg  [2:0]   es = E_IDLE;
+    reg  [23:0]  eC = 24'd0;                     // colour read back
+    reg  [5:0]   ewait = 6'd0;                   // read-back timeout
     reg  [6:0]   ea = 7'd0;                      // template address
     reg  [15:0]  eA = 16'd0, eB = 16'd0, ebin = 16'd0;
     reg  [19:0]  bcd = 20'd0;
@@ -242,6 +250,7 @@ module tcpeng #(
         iss <= iss + 32'd64;
         ov <= 1'b0;
         px_v <= 1'b0;
+        rd_req <= 1'b0;
         case (st)
             // ---- collect the header words ----
             S_HDR: if (iv) begin
@@ -356,6 +365,10 @@ module tcpeng #(
                         E_CHAR: begin
                             ea <= ea + 7'd1;
                             if (trom(ea) == 8'h00) es <= E_IDLE;
+                            else if (trom(ea) == 8'h03) begin
+                                ecnt <= 5'd0;
+                                es <= E_HEX;
+                            end
                             else if (trom(ea) == 8'h01 || trom(ea) == 8'h02) begin
                                 ebin <= (trom(ea) == 8'h01) ? eA : eB;
                                 bcd <= 20'd0;
@@ -374,7 +387,7 @@ module tcpeng #(
                                 es <= E_DIG;
                             end
                         end
-                        default: begin                                  // E_DIG: five digits, leading zeros skipped
+                        E_DIG: begin                                    // five digits, leading zeros skipped
                             if (bcd4 != 4'd0 || enz || edig == 3'd4) begin
                                 putc({4'h3, bcd4});
                                 enz <= 1'b1;
@@ -383,6 +396,22 @@ module tcpeng #(
                             edig <= edig + 3'd1;
                             if (edig == 3'd4) es <= E_CHAR;
                         end
+                        E_RDW: begin                                    // wait for the canvas; no answer = outside the canvas
+                            ewait <= ewait + 6'd1;
+                            if (rd_v) begin
+                                eC <= rd_rgb;
+                                ea <= T_PX;
+                                es <= E_CHAR;
+                            end
+                            else if (&ewait) es <= E_IDLE;
+                        end
+                        E_HEX: begin                                    // six hex digits
+                            putc((eC[23:20] < 4'd10) ? {4'h3, eC[23:20]} : 8'h57 + {4'd0, eC[23:20]});
+                            eC <= {eC[19:0], 4'd0};
+                            ecnt <= ecnt + 5'd1;
+                            if (ecnt == 5'd5) es <= E_CHAR;
+                        end
+                        default: es <= E_IDLE;
                     endcase
                 end
                 else if (remain == 16'd0) st <= S_DRAIN;
@@ -393,7 +422,15 @@ module tcpeng #(
                     if (c == "\n") begin
                         pst <= L_START;
                         case (pst)
-                            L_Y: if (pn != 4'd0) respond(T_PX, pxx, pyy);
+                            L_Y: if (pn != 4'd0) begin                  // read a pixel: ask the canvas, then answer
+                                rd_req <= 1'b1;
+                                rd_x <= pxx;
+                                rd_y <= pyy;
+                                eA <= pxx;
+                                eB <= pyy;
+                                ewait <= 6'd0;
+                                es <= E_RDW;
+                            end
                             L_C: if (pn == 4'd6 || (pn == 4'd8 && pc[7:0] != 8'h00) || pn == 4'd2) begin
                                 px_v <= 1'b1;
                                 px_x <= pxx;

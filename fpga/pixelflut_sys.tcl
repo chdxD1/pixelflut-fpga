@@ -10,7 +10,7 @@
 #                  mode; off = the prefix is routed to the card's address)  [8] clear the pixelflut counters (toggle)
 #                  [9] clear the canvas on the card (toggle)
 #   0x0510 MAC low 32 bits   0x0520 MAC high 16 bits   0x0530 IPv4 address (10.0.0.1 = 0x0A000001)
-#   0x0540 width (reset 1920)   0x0550 height (reset 1080)   0x0560 TCP port (reset 1234)   0x0570 prefix length (reset 64)
+#   0x0540 width (reset 1920)   0x0550 height (reset 1080; width x height at most 2073600)   0x0560 TCP port (reset 1234)   0x0570 prefix length (reset 64)
 #   0x0580..0x05B0 IPv6 address, most significant word first   0x0740..0x0770 pixel prefix, most significant word first
 #   0x05C0 chunk address low   0x05D0 chunk address high   0x05E0 chunk set {[8] table valid, [4] toggle = write, [2:0] chunk}:
 #          bus address of one of the eight 1 MiB chunks of the host framebuffer (written by the pxfpga driver); the
@@ -26,17 +26,16 @@
 #   0x06F0 TCP connections opened  0x0700 TCP pixels  0x0710 TCP payload bytes parsed
 #   0x0720 TCP reply frames queued  0x0730 TCP reply frames dropped
 #   QSFP side at 0x800 (same layout as the first registers of a bitw side):
-#     +0x000 lctl: [3:0] TX polarity invert per lane, [7:4] rx_set_locktoref, [11:8] rx_set_locktodata, [12] capture arm
-#            toggle, [13] capture-all, [14] transceiver reset, [16] no alignment markers, [17] clear counters toggle,
-#            [21:18] serial loopback per lane, [22] capture triggers on a marker, [26] RX header swap, [31:28] RX polarity invert
-#     +0x010 lstat: [3:0] lockedtoref, [7:4] lockedtodata, [11:8] block lock, [15:12] rx_ready, [23:20] capture done,
+#     +0x000 lctl: [3:0] TX polarity invert per lane, [7:4] rx_set_locktoref, [11:8] rx_set_locktodata, [14] transceiver
+#            reset, [16] no alignment markers, [17] clear counters toggle,
+#            [21:18] serial loopback per lane, [26] RX header swap, [31:28] RX polarity invert
+#     +0x010 lstat: [3:0] lockedtoref, [7:4] lockedtodata, [11:8] block lock, [15:12] rx_ready,
 #            [27:24] tx_ready, [28] pll_locked, [29] pll_cal_busy, [30] lanes aligned, [31] QSFP ModPrsL
 #     +0x020..050 rx_clkout Hz per lane, +0x060..090 markers [27:0] + last lane id [31:28], +0x0A0..0D0 bad headers,
 #     +0x0E0..110 blocks, +0x120 {lanemap[31:24], alignment losses[23:0]}, +0x130 marker groups,
 #     +0x140 rx_mac frames, +0x150 rx CRC errors, +0x160 rx MAC-control frames dropped, +0x170 rx runts,
 #     +0x180 TCP receive FIFO frames in, +0x190 drops, +0x1A0 level (words), +0x1B0 frames out,
 #     +0x1C0 tx_mac frames sent, +0x1D0 PAUSE frames sent, +0x1E0 groups sent by pcs_tx, +0x1F0 tx_mac debug
-#   capture RAMs (1024 x 128 bit per lane): QSFP lanes at 0x20000 + n*0x4000
 package require -exact qsys 25.1
 create_system pixelflut_sys
 set_project_property DEVICE_FAMILY "Arria 10"
@@ -127,15 +126,6 @@ set_instance_parameter_value i2c1 FIFO_DEPTH 16
 add_instance i2c altera_avalon_i2c
 set_instance_parameter_value i2c FIFO_DEPTH 16
 add_instance tsd altera_temp_sense
-foreach n {capq0 capq1 capq2 capq3} {
-    add_instance $n altera_avalon_onchip_memory2
-    set_instance_parameter_value $n memorySize 16384
-    set_instance_parameter_value $n dataWidth 128
-    set_instance_parameter_value $n dualPort 1
-    set_instance_parameter_value $n singleClockOperation 0
-    set_instance_parameter_value $n writable 1
-    set_instance_parameter_value $n initMemContent 0
-}
 # transceivers: the QSFP lanes at 10.3125 Gb/s, one ATX PLL and one reset controller
 foreach {p rate volt} {q 10312.5 0} {
     add_instance pll$p altera_xcvr_atx_pll_a10
@@ -211,28 +201,6 @@ add_connection bridge.m0 i2c1.csr
 set_connection_parameter_value bridge.m0/i2c1.csr baseAddress 0x00200
 add_connection bridge.m0 i2c.csr
 set_connection_parameter_value bridge.m0/i2c.csr baseAddress 0x00300
-# one more pipelined 128-bit bridge per side in front of its four capture RAMs (RAM -> response register missed
-# coreclkout setup by 0.36 ns with eight RAMs on one mux)
-foreach {cb cbase} {capbq 0x20000} {
-    add_instance $cb altera_avalon_mm_bridge
-    set_instance_parameter_value $cb DATA_WIDTH 128
-    set_instance_parameter_value $cb ADDRESS_WIDTH 16
-    set_instance_parameter_value $cb USE_AUTO_ADDRESS_WIDTH 0
-    set_instance_parameter_value $cb MAX_BURST_SIZE 1
-    set_instance_parameter_value $cb MAX_PENDING_RESPONSES 4
-    set_instance_parameter_value $cb PIPELINE_COMMAND 1
-    set_instance_parameter_value $cb PIPELINE_RESPONSE 1
-    add_connection hip.coreclkout_hip $cb.clk
-    add_connection hip.app_nreset_status $cb.reset
-    add_connection front.m0 $cb.s0
-    set_connection_parameter_value front.m0/$cb.s0 baseAddress $cbase
-}
-foreach {m cb b} {capq0 capbq 0x0000 capq1 capbq 0x4000 capq2 capbq 0x8000 capq3 capbq 0xC000} {
-    add_connection hip.coreclkout_hip $m.clk1
-    add_connection hip.app_nreset_status $m.reset1
-    add_connection $cb.m0 $m.s1
-    set_connection_parameter_value $cb.m0/$m.s1 baseAddress $b
-}
 
 proc export_if {name src type} { eval add_interface $name $type; set_interface_property $name EXPORT_OF $src }
 export_if pcie_refclk hip.refclk {clock sink}
@@ -253,11 +221,6 @@ export_if tsd_ctl tsd.corectl {conduit end}
 export_if tsd_eoc tsd.eoc {conduit end}
 export_if tsd_rst tsd.reset {conduit end}
 export_if tsd_temp tsd.tempout {conduit end}
-foreach n {capq0 capq1 capq2 capq3} {
-    export_if ${n}_clk2 $n.clk2 {clock sink}
-    export_if ${n}_reset2 $n.reset2 {reset sink}
-    export_if ${n}_s2 $n.s2 {avalon slave}
-}
 foreach inst {phyq pllq rstq} {
     foreach i [get_instance_interfaces $inst] {
         if {[string match "pll*" $inst] && [string equal $i "tx_serial_clk"]} continue

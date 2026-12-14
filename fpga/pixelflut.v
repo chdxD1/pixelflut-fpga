@@ -19,7 +19,7 @@
 //   pingxelflut    pxrx     ICMPv6 echo request to the card's address with the pixel in the payload
 //   ARP, NDP       pxrx + pxtx   the card answers for its IPv4 address, its IPv6 address and (on-link mode) the whole
 //                                pixel prefix; in routed mode the prefix is routed to the card's address instead
-//   Pixelflut TCP  tcpeng   the classic ASCII protocol (PX / SIZE / HELP) over IPv4 and IPv6
+//   Pixelflut TCP  tcpeng   the classic ASCII protocol (PX write and read / SIZE / HELP) over IPv4 and IPv6
 //
 // Clock domains: rxclk[0] (lane 0 recovered clock, 161 MHz) runs rx_mac and pxrx, txclk[0] the TCP engine, the reply
 // builder, the canvas scan and tx_mac, coreclk (PCIe application clock, 250 MHz) the PCIe write master, clk_u59 (100 MHz) the
@@ -33,17 +33,15 @@
 //     [3:0]   TX lane polarity invert                  [0] ARP/ND responder       [3] TCP engine
 //     [7:4]   rx_set_locktoref per lane                [1] pixelflut-v6           [4] framebuffer writer
 //     [11:8]  rx_set_locktodata per lane               [2] pingxelflut            [5] pixels only inside the prefix
-//     [12]    capture arm (toggle)                     [8] clear the pixelflut counters (toggle)  [9] clear the canvas (toggle)
-//     [13]    capture all (also invalid blocks)            [6] NDP for the whole pixel prefix (on-link mode)
-//     [14]    transceiver reset
+//     [14]    transceiver reset                        [6] NDP for the whole pixel prefix (on-link mode)
+//                                                      [8] clear the pixelflut counters (toggle)  [9] clear the canvas (toggle)
 //     [16]    TX without alignment markers
 //     [17]    clear link counters (toggle)
 //     [21:18] serial loopback per lane
-//     [22]    capture: wait for an alignment marker
 //     [26]    swap the two 32-bit halves of rx data
 //     [31:28] RX lane polarity invert
 //
-//   lstat = {modprsl, aligned, pll_cal_busy, pll_locked, txrdy[3:0], cap_done[3:0], 4'd0, rxrdy[3:0],
+//   lstat = {modprsl, aligned, pll_cal_busy, pll_locked, txrdy[3:0], 8'd0, rxrdy[3:0],
 //            block lock[3:0], lockedtodata[3:0], lockedtoref[3:0]}
 // =====================================================================================================================
 module pixelflut (
@@ -122,11 +120,7 @@ module pixelflut (
     wire [127:0] rxd [0:3];                          // PHY parallel data (64 bits used per lane)
     wire [19:0]  rxc [0:3];
     wire [63:0]  txd [0:3];
-    wire [3:0]   cap_done;                           // lane capture RAMs (debug: raw 66-bit blocks per lane, 1024 entries)
     wire [31:0]  freq [0:3], cnt_am [0:3], cnt_bad [0:3], cnt_blk [0:3];   // per lane: rx clock frequency, markers, bad headers, blocks
-    wire [9:0]   cap_addr [0:3];
-    wire [127:0] cap_data [0:3];
-    wire [3:0]   cap_wr;
     wire [3:0]   blk;                                // block lock per lane
     wire         aligned;                            // all four lanes deskewed and reordered
     wire [7:0]   lanemap;                            // physical -> logical lane map (2 bits per lane)
@@ -136,7 +130,7 @@ module pixelflut (
     reg  [1:0]   sync_xrst = 2'b00;
     always @(posedge clk_u59) sync_xrst <= {sync_xrst[0], lctl[14]};
     wire         xcvr_reset = ~npor | sync_xrst[1];
-    wire [31:0]  lstat = {modprsl, aligned, pll_cal_busy, pll_locked, txrdy, cap_done, 4'd0, rxrdy, blk, ltd, ltr};
+    wire [31:0]  lstat = {modprsl, aligned, pll_cal_busy, pll_locked, txrdy, 4'd0, 4'd0, rxrdy, blk, ltd, ltr};
     wire         rclk, tclk;                         // receive-side / transmit-side clock (lane 0)
     assign       rclk = rxclk[0];
     assign       tclk = txclk[0];
@@ -154,8 +148,8 @@ module pixelflut (
     wire         pclr = pxctl[8];
 
     // ------------------------------------------------------------------
-    // Receive lanes: per-lane block sync + capture RAM, then lane
-    // alignment into 4-block groups
+    // Receive lanes: per-lane block sync, then lane alignment into
+    // 4-block groups
     // ------------------------------------------------------------------
     wire [3:0]   lval, lam, llock;                   // per lane: block valid, block is an alignment marker, block lock
     wire [263:0] lblk;                               // the four 66-bit blocks
@@ -165,47 +159,8 @@ module pixelflut (
         pcs_rx_lane rl (.clk(rxclk[i]), .rxd(rxd[i][63:0]), .rxinv(lctl[28 + i]), .rxswap(lctl[26]), .clr(lctl[17]),
                         .bval(lval[i]), .blk(lblk[66*i +: 66]), .is_am(lam[i]), .am_lane(lml[2*i +: 2]), .lock(llock[i]),
                         .cnt_am(cnt_am[i]), .cnt_bad(cnt_bad[i]), .cnt_blk(cnt_blk[i]));
-        // Lane capture (debug): on an arm toggle (lctl[12]) record 1024 blocks into the lane's capture RAM, either at
-        // once or - with lctl[22] - starting at the next alignment marker; lctl[13] also records invalid blocks.
-        // Entry: {52'd0, 2'b00, marker lane, is_am, valid, lock, block[65:0]}
-        reg [2:0]   sync_arm = 3'd0;
-        reg [1:0]   sync_trig = 2'd0, sync_capall = 2'd0;
-        reg         capturing = 1'b0, waiting = 1'b0, done = 1'b0, wr = 1'b0;
-        reg [9:0]   waddr = 10'd0, wa_q = 10'd0;
-        reg [127:0] wdata = 128'd0;
         reg [9:0]   fdiv = 10'd0;                    // rx clock / 1024, counted below in clk_u59 for the frequency readout
-        always @(posedge rxclk[i]) begin
-            sync_arm <= {sync_arm[1:0], lctl[12]};
-            sync_trig <= {sync_trig[0], lctl[22]};
-            sync_capall <= {sync_capall[0], lctl[13]};
-            fdiv <= fdiv + 10'd1;
-            wr <= 1'b0;
-            if (sync_arm[1] ^ sync_arm[2]) begin
-                capturing <= !sync_trig[1];
-                waiting <= sync_trig[1];
-                waddr <= 10'd0;
-                done <= 1'b0;
-            end else begin
-                if (waiting && lam[i]) begin
-                    waiting <= 1'b0;
-                    capturing <= 1'b1;
-                end
-                if ((capturing || (waiting && lam[i])) && (lval[i] || sync_capall[1])) begin
-                    wr <= 1'b1;
-                    wa_q <= waddr;
-                    waddr <= waddr + 10'd1;
-                    wdata <= {52'd0, 2'b00, lml[2*i +: 2], lam[i], lval[i], llock[i], lblk[66*i +: 66]};
-                    if (&waddr) begin
-                        capturing <= 1'b0;
-                        done <= 1'b1;
-                    end
-                end
-            end
-        end
-        assign cap_wr[i] = wr;
-        assign cap_addr[i] = wa_q;
-        assign cap_data[i] = wdata;
-        assign cap_done[i] = done;
+        always @(posedge rxclk[i]) fdiv <= fdiv + 10'd1;
         // recovered-clock frequency: count fdiv[9] edges per second (x1024 = Hz)
         reg [2:0]  sync_f = 3'd0;
         reg [21:0] fcnt = 22'd0;
@@ -297,7 +252,7 @@ module pixelflut (
 
     // ------------------------------------------------------------------
     // Platform Designer system: PCIe endpoint (registers, TXS port),
-    // capture RAMs, I2C masters, temperature sensor, transceiver PLL,
+    // I2C masters, temperature sensor, transceiver PLL,
     // reset controller and the 4-lane PHY
     // ------------------------------------------------------------------
     pixelflut_sys u_sys (
@@ -348,11 +303,6 @@ module pixelflut (
         .qrxf_export (rx_f), .qrxcrc_export (rx_crc), .qrxctrl_export (rx_ctrl), .qrxshort_export (rx_short),
         .qfin_export (tr_in), .qfdrop_export (tr_drop), .qflvl_export (tr_lvl), .qfout_export (tr_out), .qtxf_export (tx_f), .qtxpz_export (tx_pz), .qtxg_export (n_txg),
         .qtxdbg_export (tx_dbg),
-        // capture RAMs (one 1024 x 128 dual-port RAM per lane, written in the lane's clock)
-        .capq0_clk2_clk (rxclk[0]), .capq0_reset2_reset (1'b0), .capq0_reset2_reset_req (1'b0), .capq0_s2_address (cap_addr[0]), .capq0_s2_chipselect (cap_wr[0]), .capq0_s2_clken (1'b1), .capq0_s2_write (cap_wr[0]), .capq0_s2_writedata (cap_data[0]), .capq0_s2_byteenable (16'hFFFF), .capq0_s2_readdata (),
-        .capq1_clk2_clk (rxclk[1]), .capq1_reset2_reset (1'b0), .capq1_reset2_reset_req (1'b0), .capq1_s2_address (cap_addr[1]), .capq1_s2_chipselect (cap_wr[1]), .capq1_s2_clken (1'b1), .capq1_s2_write (cap_wr[1]), .capq1_s2_writedata (cap_data[1]), .capq1_s2_byteenable (16'hFFFF), .capq1_s2_readdata (),
-        .capq2_clk2_clk (rxclk[2]), .capq2_reset2_reset (1'b0), .capq2_reset2_reset_req (1'b0), .capq2_s2_address (cap_addr[2]), .capq2_s2_chipselect (cap_wr[2]), .capq2_s2_clken (1'b1), .capq2_s2_write (cap_wr[2]), .capq2_s2_writedata (cap_data[2]), .capq2_s2_byteenable (16'hFFFF), .capq2_s2_readdata (),
-        .capq3_clk2_clk (rxclk[3]), .capq3_reset2_reset (1'b0), .capq3_reset2_reset_req (1'b0), .capq3_s2_address (cap_addr[3]), .capq3_s2_chipselect (cap_wr[3]), .capq3_s2_clken (1'b1), .capq3_s2_write (cap_wr[3]), .capq3_s2_writedata (cap_data[3]), .capq3_s2_byteenable (16'hFFFF), .capq3_s2_readdata (),
         // transceiver PLL (ATX) and reset controller
         .pllq_pll_refclk0_clk (clk_y5), .pllq_pll_powerdown_pll_powerdown (pll_powerdown), .pllq_pll_locked_pll_locked (pll_locked), .pllq_pll_cal_busy_pll_cal_busy (pll_cal_busy),
         .rstq_clock_clk (clk_u59), .rstq_reset_reset (xcvr_reset), .rstq_pll_select_pll_select (4'd0),

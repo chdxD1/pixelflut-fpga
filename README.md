@@ -27,7 +27,7 @@ on the card is not used here.
 |---|---|---|
 | **pixelflut-v6** | any IPv6 packet to `<prefix>:XXXX:YYYY:RRGG:BB00` (for example `ping 2001:db8::64:c8:ff00:0` paints 100,200 red) | one packet, one pixel; nothing is answered |
 | **pingxelflut** | ICMPv6 echo request to the card's address, payload `0xCC`, x, y, r, g, b | payload `0xAA` asks for the canvas size |
-| **Pixelflut over TCP** | `PX x y rrggbb`, also `rrggbbaa` and `gg` | `SIZE`, `HELP`; `PX x y` answers `000000`; IPv4 and IPv6; 32 connections |
+| **Pixelflut over TCP** | `PX x y rrggbb`, also `rrggbbaa` and `gg` | `PX x y` reads a pixel, `SIZE`, `HELP`; IPv4 and IPv6; 32 connections |
 | **ARP** | | the card answers for its IPv4 address |
 | **NDP** | | the card answers for its IPv6 address and, in on-link mode, for every address in the pixel prefix |
 
@@ -40,7 +40,7 @@ subnet.
 
 ```
 QSFP 40GBASE-R -> PCS -> MAC -+-> classifier (pixelflut-v6, pingxelflut, ARP, NDP) --+--> canvas in block RAM
-                              +-> TCP engine (PX / SIZE / HELP) ---------------------+    (2 M pixels, 1 write per clock)
+                              +-> TCP engine (PX / SIZE / HELP) ---------------------+    (1920 x 1080 x 24 bit, 1 write per clock)
                                         |                                                      |  scan-out, 77 passes/s
 QSFP <- PCS <- MAC <- ARP replies, neighbour advertisements, TCP segments            PCIe memory writes (bus master)
                                                                                                |
@@ -51,8 +51,7 @@ QSFP <- PCS <- MAC <- ARP replies, neighbour advertisements, TCP segments       
   at the 40G line rate.
 - A pixel costs one write into the canvas RAM, 161 million per second in any order. A 40 GbE link delivers at most
   59.5 million packets per second, so no pixel is dropped, and the last write to a position wins.
-- The canvas holds 20 bits per pixel (red 7, green 7, blue 6): that is what fits into the FPGA's block RAM for two
-  million pixels. The lowest one or two bits of a colour are lost.
+- The canvas holds 1920 x 1080 pixels with 24 bits each. That takes almost all of the FPGA's block RAM.
 - The scan-out copies the canvas to the host in 256-byte PCIe writes, about 640 MB/s, whatever the pixel traffic
   looks like. The host sees a pixel at most 13 ms after it arrived.
 - The TCP engine is small and honest about it: in-order data only, no retransmission of its own responses, one
@@ -99,7 +98,7 @@ sudo tools/pixelflut.py                                        # status and coun
 | `--prefix PREFIX/LEN` | the pixel prefix |
 | `--prefix-mode onlink\|routed` | `onlink`: the card answers NDP for every address of the prefix. `routed`: it answers only for its own address and the prefix is routed to that address |
 | `--protocols` | comma list of `arp`, `ndp`, `v6`, `ping`, `tcp`, or `all`, `none` (`arp` and `ndp` are one switch) |
-| `--size WxH`, `--port N` | canvas size (at most 2097152 pixels), TCP port |
+| `--size WxH`, `--port N` | canvas size (at most 2073600 pixels), TCP port |
 | `--prefix-check 0` | paint from every IPv6 packet, as the reference server does |
 | `--canvas 0\|1`, `--clear-canvas`, `--snapshot FILE.ppm` | PCIe writes to the host off / on, black canvas, save the canvas |
 | `--testgen MPIX[:rows]`, `--measure SECONDS` | built-in pixel generator (million pixels per second), pixel rates over a time |
@@ -143,19 +142,19 @@ QSFP+ cable:
 |---|---|
 | link | 40GBASE-R up and aligned, no CRC errors |
 | ARP, NDP | answered for the card's addresses and, in on-link mode, for pixel addresses; routed mode answers only for the card's address |
-| pixelflut-v6 | `ping` to pixel addresses; a full-screen image flooded in random order arrives bit-exact (after the 7/7/6-bit reduction) |
+| pixelflut-v6 | `ping` to pixel addresses; a full-screen image flooded in random order arrives bit-exact |
 | real traffic | 11.6 million packets per second from kernel pktgen (all the client can send): 69.6 million packets, none lost |
 | canvas capacity | built-in generator: 59.8 and 161 million scattered pixels per second written, none dropped (40 GbE delivers at most 59.5 million) |
-| scan-out | 76.7 passes per second, 645 MB/s over PCIe Gen3 x4 |
-| TCP | `nc` over IPv4 and IPv6 (`PX`, `SIZE`, `HELP`); a full-screen image over 16 connections at 8 million pixels per second |
+| scan-out | 77.7 passes per second, 645 MB/s over PCIe Gen3 x4 |
+| TCP | `nc` over IPv4 and IPv6 (`PX` write and read-back with exact colours, `SIZE`, `HELP`); a full-screen image over 16 connections at 8 million pixels per second, bit-exact |
 | V4L2 | `v4l2-ctl` streams at 60.0 frames per second, `ffmpeg -f v4l2` reads frames (`XBGR32`) |
-| timing | closed in all corners; 11 % of the ALMs, 84 % of the M20K blocks |
+| timing | closed in all corners; 11 % of the ALMs, 97 % of the M20K blocks |
 
 Not done or open:
 
 - No traffic source here reaches 59.5 million packets per second, so the full line rate is shown by the built-in
   generator and by simulation, not by real traffic.
-- `PX x y` over TCP does not read the canvas back.
+- The canvas cannot grow beyond 1920 x 1080: the block RAM is full.
 - No VLAN tags for TCP, one optional 802.1Q tag for the other protocols.
 - The board sensors on I2C bus 2 did not answer under this bitstream (the retimer on bus 1 does).
 

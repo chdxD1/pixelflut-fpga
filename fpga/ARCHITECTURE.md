@@ -20,7 +20,7 @@ flowchart LR
     PXTX --> ARB --> TXMAC[tx_mac] --> PCSTX[pcs_tx]
     SCAN["canvas scan<br/>1 pixel per clock"]
   end
-  RAM[("canvas RAM<br/>2M pixels x 20 bit")]
+  RAM[("canvas RAM<br/>1920 x 1080 x 24 bit")]
   CW --> RAM --> SCAN
   TCP -- "pixel FIFO" --> CW
   subgraph cclk["PCIe application clock (250 MHz)"]
@@ -40,7 +40,7 @@ flowchart LR
 | pingxelflut size | `pxrx`, `pxtx` | the same with first payload byte `0xAA` | | echo reply with `0xBB`, width, height |
 | ARP | `pxrx`, `pxtx` | request for the card's IPv4 address | | ARP reply |
 | NDP | `pxrx`, `pxtx` | neighbour solicitation for the card's address, in on-link mode also for any address inside the pixel prefix (not duplicate address detection) | | neighbour advertisement |
-| Pixelflut TCP | `tcpeng` | TCP to the card's IPv4 or IPv6 address and port | `PX x y rrggbb`, `PX x y rrggbbaa`, `PX x y gg` | `PX x y` reads `000000`, `SIZE`, `HELP` |
+| Pixelflut TCP | `tcpeng` | TCP to the card's IPv4 or IPv6 address and port | `PX x y rrggbb`, `PX x y rrggbbaa`, `PX x y gg` | `PX x y` reads the pixel from the canvas, `SIZE`, `HELP` |
 
 The address layout of pixelflut-v6 is the one of the reference server
 ([sbernauer/pixelflut-v6](https://github.com/sbernauer/pixelflut-v6), `dpdk-server/pixelflut-v6-server.c`). The
@@ -56,7 +56,7 @@ the card answers NDP only for its own address and the pixel prefix is routed to 
 | `pxrx.v` | `pxrx` | RX | registers the first 128 bytes of each frame, classifies, emits one pixel or one reply request |
 | `pxtx.v` | `pxtx` | TX | builds ARP replies, neighbour advertisements and size responses, ICMPv6 checksum included |
 | `tcpeng.v` | `tcpeng` | TX | TCP server: connection slots, in-order receive, ASCII command parser, replies |
-| `canvas.v` | `canvas_ram`, `canvas` | RX, TX, PCIe | the canvas in block RAM, write arbitration, clear, scan-out and PCIe burst master |
+| `canvas.v` | `canvas_ram`, `canvas` | RX, TX, PCIe | the canvas in block RAM, write arbitration, clear, scan-out, read-back and PCIe burst master |
 | `fbwr.v` | `px_idx`, `px_in`, `fbwr` | | pixel index computation and pixel FIFO (used by both back ends); `fbwr` is the alternative direct back end |
 | `pxcore.v` | `pxcore` | all three | the modules above wired together, the test pixel generator (also the unit under test of `sim/tb_chain.v`) |
 | `pixelflut.v` | top level | | transceivers, PCS, MACs, `pxcore`, Platform Designer system |
@@ -65,20 +65,25 @@ the card answers NDP only for its own address and the pixel prefix is routed to 
 ## Canvas and PCIe
 
 A pixel (x, y) is word number `x + y * width`, both in the canvas RAM and in the host framebuffer. The framebuffer is
-8 MiB in eight 1 MiB chunks, so the canvas holds at most 2097152 pixels (1920 x 1080 fits). The driver allocates the
-chunks and writes their bus addresses into a table on the card.
+8 MiB in eight 1 MiB chunks. The canvas holds at most 2073600 pixels (1920 x 1080). The driver allocates the chunks
+and writes their bus addresses into a table on the card.
 
-**The canvas back end (default).** The canvas is a 2097152 x 20 bit RAM made of 2048 M20K blocks (64 `altsyncram`
-blocks of 32768 words, with registered fan-out and a pipelined output multiplexer). A pixel is stored as R7 G7 B6.
+**The canvas back end (default).** The canvas stores 24 bits per pixel, addressed by the pixel's word number.
+24 bits match no M20K word width, and an M20K has too few byte-enable lanes to share words between pixels. So each
+pixel is split over two RAMs with the same address: 20 bits in blocks used as 1024 x 20, 4 bits in blocks used as
+8192 x 2. Together that is 2533 M20K blocks, almost all the device has. Both RAMs are built from 64 `altsyncram`
+blocks of 32768 pixels with registered fan-out and a pipelined output multiplexer.
 
 - Writing costs one RAM write in the receive clock: 161 million pixels per second in any order. A 40 GbE link
   delivers at most 59.5 million minimum-size frames per second, so no pixel is ever dropped for lack of capacity,
   and the last write to a position wins.
 - Pixels from the TCP engine wait in a small FIFO and use the write cycles the receive path leaves free.
-- The scan-out reads one pixel per clock, expands it to the bytes B, G, R, 0 (V4L2 `XBGR32`), packs four pixels into
-  a 128-bit word and hands the words through a FIFO to the PCIe clock. There a burst master writes them in 256-byte
-  bursts to the hard IP's TXS port (Avalon-MM, 64-bit addresses), so each burst is one memory write TLP.
-- The scan covers all 8 MiB about 77 times per second (640 MB/s), whatever the pixel traffic looks like.
+- The scan-out reads one pixel per clock. A `PX x y` read-back from the TCP engine takes one of those read cycles.
+  A read-back can return the colour from before a write that is still on its way.
+- The scan-out expands the pixels to the bytes B, G, R, 0 (V4L2 `XBGR32`), packs four into a 128-bit word and hands
+  the words through a FIFO to the PCIe clock. There a burst master writes them in 256-byte bursts to the hard IP's
+  TXS port (Avalon-MM, 64-bit addresses), so each burst is one memory write TLP.
+- The scan covers the canvas about 77 times per second (640 MB/s), whatever the pixel traffic looks like.
 
 **The direct back end** (`pxcore` parameter `CANVAS = 0`, `fbwr.v`). No canvas on the card: every pixel is written
 to the host as it arrives, with exact 24-bit colour. Pixels of one 64-byte line that arrive in order are combined
@@ -96,9 +101,10 @@ to 161 million per second in the receive clock, to measure the back end without 
 - Responses are sent once, with the ACK of the segment that asked. They are not retransmitted. At most 256 bytes of
   responses per segment.
 - One byte of payload per clock for all connections together, about 160 MB/s.
-- The advertised receive window is 8192 bytes per connection, so that all connections together cannot overrun the
-  256 KB frame FIFO in front of the engine.
-- `PX x y` (read) answers `000000`: reading the canvas back is not implemented.
+- The advertised receive window is 4096 bytes per connection, so that all connections together cannot overrun the
+  128 KB frame FIFO in front of the engine.
+- `PX x y` (read) is answered from the canvas; a position outside the canvas gets no answer. With the direct back
+  end every pixel reads `000000`.
 
 ## Simulation
 
@@ -109,6 +115,6 @@ to 161 million per second in the receive clock, to measure the back end without 
 | `tb_px` | `pxrx` with crafted frames: pixel fields, reply requests, prefix check |
 | `tb_tx` | `pxtx` frames byte by byte, ICMPv6 checksums |
 | `tb_fbwr` | direct back end: pixel streams from two clocks into a host memory model with scattered chunks and random wait states |
-| `tb_canvas` | canvas back end: scattered and back-to-back pixels from both sources, the scanned-out framebuffer compared with a reference, burst rules, clear |
+| `tb_canvas` | canvas back end: scattered and back-to-back pixels from both sources, the scanned-out framebuffer compared with a reference, burst rules, read-back, clear |
 | `tb_tcp` | `tcpeng` against a scripted client (`sim/tcp_gen.py`): handshake, split commands, duplicate ACK, bad FCS, FIN, RST, checksums, IPv4 and IPv6 |
 | `tb_chain` | all protocols through PCS and MAC in both directions into `pxcore` (direct back end), framebuffer contents and replies checked |

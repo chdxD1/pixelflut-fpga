@@ -6,7 +6,7 @@
   sudo tools/pixelflut.py --mac 02:ca:7a:00:00:02 --ip4 10.0.0.1 --ip6 2001:db8::1 --prefix 2001:db8::/64 --protocols all
   sudo tools/pixelflut.py --ip6 fd00::1 --prefix 2001:db8:f00::/64 --prefix-mode routed   # the prefix is routed to fd00::1
   sudo tools/pixelflut.py --protocols v6,ping,ndp           # any of: arp, ndp (one switch: arp = ndp), v6, ping, tcp; all; none
-  sudo tools/pixelflut.py --size 1920x1080 --port 1234      # canvas size (at most 2097152 pixels), TCP port
+  sudo tools/pixelflut.py --size 1920x1080 --port 1234      # canvas size (at most 2073600 pixels), TCP port
   sudo tools/pixelflut.py --prefix-check 0                  # paint from every IPv6 packet, as the reference server does
   sudo tools/pixelflut.py --canvas 0                        # stop the PCIe writes into the host framebuffer (1 = write)
   sudo tools/pixelflut.py --retimer-rate 10.3125            # QSFP retimer to 40GBASE-R lane rate (after every power cycle)
@@ -24,7 +24,7 @@ ARP for --ip4. --prefix-mode decides how the pixel addresses reach it:
            the link (client: ip -6 route add 2001:db8::/64 dev <port>); the card's address may lie inside it
   routed   the card is silent for the prefix; route it to the card's address
            (client or router: ip -6 route add 2001:db8:f00::/64 via fd00::1)
-The classic TCP protocol (https://github.com/defnull/pixelflut: "PX x y rrggbb", "SIZE", "HELP") listens on --ip4
+The classic TCP protocol (https://github.com/defnull/pixelflut: "PX x y rrggbb", "PX x y", "SIZE", "HELP") listens on --ip4
 and the --ip6 address, --port. Register map: fpga/pixelflut_sys.tcl.
 """
 import argparse, ctypes, glob, ipaddress, mmap, os, sys, time
@@ -168,7 +168,7 @@ def main():
         b.wr(R["plen"], n.prefixlen)
     if a.size:
         w, h = (int(x) for x in a.size.lower().split("x"))
-        if w * h > 1 << 21 or not 0 < w < 65536 or not 0 < h < 65536: sys.exit("the canvas holds at most 2097152 pixels")
+        if w * h > 2073600 or not 0 < w < 65536 or not 0 < h < 65536: sys.exit("the canvas holds at most 2073600 pixels (1920 x 1080)")
         b.wr(R["width"], w); b.wr(R["height"], h)
     if a.port: b.wr(R["port"], a.port)
     if a.protocols is not None:

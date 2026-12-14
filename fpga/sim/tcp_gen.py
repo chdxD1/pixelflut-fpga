@@ -35,10 +35,11 @@ def seg(v6, sport, seq, ack, flags, data=b"", opts=b""):
 FIN, SYN, RST, PSH, ACK = 1, 2, 4, 8, 16
 LONG = b"".join(b"PX %d %d 0a0b0c\n" % (n, n) for n in range(100, 190))
 
-def scenario(conns=((0, 40000), (1, 40001), (0, 40002))):
+def scenario(conns=((0, 40000), (1, 40001), (0, 40002)), rb=lambda x, y: (x & 255) << 16 | (y & 255) << 8 | 0x5A):
+    """rb(x, y) = the colour a read-back returns (tb_tcp models the canvas as {x, y, 0x5A})"""
     """yields (err, frame, expectation) with expectation = None or (flags, ack, payload)"""
     out, pix = [], []
-    help_ = b"PX x y rrggbb[aa]: set a pixel\nPX x y: 000000 (write-only canvas)\nSIZE: canvas size\n"
+    help_ = b"PX x y rrggbb[aa]: set a pixel\nPX x y: get a pixel\nSIZE: canvas size\n"
     for v6, sp in conns:
         s = 1000
         out.append((0, seg(v6, sp, s, 0, SYN, opts=bytes.fromhex("020405b401010402")), (SYN | ACK, s + 1, b"")))
@@ -51,7 +52,7 @@ def scenario(conns=((0, 40000), (1, 40001), (0, 40002))):
             if not off and not err: s += len(d)
         data(b"SIZE\n", b"SIZE 1920 1080\n")
         data(b"PX 10 20 ff88", b"")
-        data(b"00\nPX 1 2\nPX 5 6 80\nPX 7 8 11223300\nPX 9 9 112233ff\r\nGARBAGE\nHELP\n", b"PX 1 2 000000\n" + help_)
+        data(b"00\nPX 1 2\nPX 5 6 80\nPX 7 8 11223300\nPX 9 9 112233ff\r\nGARBAGE\nHELP\n", b"PX 1 2 %06x\n" % rb(1, 2) + help_)
         pix += [(10, 20, 0xff8800), (5, 6, 0x808080), (9, 9, 0x112233)]
         data(b"PX 0 0 ffffff\n", b"", off=100)                      # out of order: duplicate ACK, not parsed
         data(b"PX 3 3 010101\n", b"", err=1, expect=False)          # bad FCS: painted but not acknowledged
@@ -60,7 +61,7 @@ def scenario(conns=((0, 40000), (1, 40001), (0, 40002))):
         pix += [(3, 3, 0x020202)]
         data(LONG, b"")
         pix += [(n, n, 0x0a0b0c) for n in range(100, 190)]
-        data(b"PX 65535 0\n", b"PX 65535 0 000000\n")
+        data(b"PX 65535 0\nPX 1919 1079\n", b"PX 1919 1079 %06x\n" % rb(1919, 1079))    # outside the canvas: no answer
         out.append((0, seg(v6, sp, s, 1, ACK | FIN), (ACK | FIN, s + 1, b"")))
         s += 1
         out.append((0, seg(v6, sp, s, 2, ACK), None))
@@ -68,7 +69,7 @@ def scenario(conns=((0, 40000), (1, 40001), (0, 40002))):
     return out, pix
 
 def check(path, conns=None, extra=None):
-    frames, pix = scenario(*([conns] if conns else []))
+    frames, pix = scenario(*([conns, lambda x, y: 0] if conns else []))
     exp = [(f, e) for err, f, e in frames if e is not None]
     got_f, got_p = [], []
     for line in open(path):
@@ -140,7 +141,7 @@ def chain_frames():
     fr.append((0, ping)); pix.append((77, 88, 0xa0b0c0))
     psz = MYMAC + CLI + b"\x86\xdd" + struct.pack("!IHBB", 0x60000000, 9, 58, 64) + C6 + MY6 + struct.pack("!BBHHH", 128, 0, 0, 7, 10) + b"\xaa"
     fr.append((0, psz))
-    tcp, tpix = scenario(CH_CONNS)
+    tcp, tpix = scenario(CH_CONNS, lambda x, y: 0)
     return fr + [(e, f) for e, f, x in tcp], pix + tpix
 CH_CONNS = ((0, 40000), (1, 40001))
 def chain_extra(path, tpix):
