@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: MIT
 """Generate the stimulus for tb_tcp.v (frames as hex lines "<err> <hex bytes>") and check its output.
    tcp_gen.py gen <frames.txt>          tcp_gen.py check <out.txt>            (tb_tcp: the engine alone)
-   tcp_gen.py chaingen <frames.txt>     tcp_gen.py chaincheck <out.txt>       (tb_chain: MAC loop, all protocols)"""
+   tcp_gen.py chaingen <frames.txt>     tcp_gen.py chaincheck <out.txt>       (tb_chain: MAC loop, all protocols)
+   tcp_gen.py stressgen <frames.txt>    tcp_gen.py stresscheck <out.txt>      (tb_tcp: random lines, random segments)"""
 import struct, sys, ipaddress
 
 MYMAC = bytes.fromhex("02ca7a000002"); CLI = bytes.fromhex("aabbccddee01")
@@ -68,6 +69,11 @@ def scenario(conns=((0, 40000), (1, 40001), (0, 40002)), rb=lambda x, y: (x & 25
         out.append((0, seg(v6, sp, s, 2, ACK | PSH, b"SIZE\n"), (RST | ACK, s + 5, b"")))
     return out, pix
 
+def canvas(pixels):
+    c = {}
+    for x, y, v in pixels: c[(x, y)] = v
+    return c
+
 def check(path, conns=None, extra=None):
     frames, pix = scenario(*([conns, lambda x, y: 0] if conns else []))
     exp = [(f, e) for err, f, e in frames if e is not None]
@@ -79,7 +85,10 @@ def check(path, conns=None, extra=None):
     fails = 0
     def bad(msg):
         nonlocal fails; fails += 1; print("FAIL:", msg)
-    if extra is None and got_p != pix: bad("pixels differ: got %d, expected %d; first diff %s" % (len(got_p), len(pix), next(((a, b) for a, b in zip(got_p, pix) if a != b), None)))
+    # a frame that falls back to the sequential engine paints its pixels again: the canvas (last write per
+    # position) and the set of pixels must be the expected ones
+    if extra is None and (set(got_p) != set(pix) or canvas(got_p) != canvas(pix)):
+        bad("pixels differ: got %d, expected %d; e.g. %s" % (len(got_p), len(pix), sorted(set(got_p) ^ set(pix))[:6]))
     if len(got_f) != len(exp): bad("%d reply frames, expected %d" % (len(got_f), len(exp)))
     snd = {}
     for n, (g, (req, (flags, ack, payload))) in enumerate(zip(got_f, exp)):
@@ -172,7 +181,113 @@ def chain_extra(path, tpix):
     print("tb_chain: %d framebuffer words, replies %s" % (len(got), kinds))
     return fails
 
-if sys.argv[1] == "gen":
+# ---- stress: one long random command stream per connection, cut into random segments ----
+def stress(seed=1, nlines=4000):
+    """returns (frames, pixels, final ack per source port): pixels as the byte-per-clock parser of tcpeng paints them"""
+    import random, re
+    rnd = random.Random(seed)
+    frames, pix, final = [], [], {}
+    for v6, sp in ((0, 41000), (1, 41001)):
+        lines = []
+        for n in range(nlines):
+            k = rnd.random()
+            x, y = rnd.choice((0, 7, 42, 640, 1919, 9999, rnd.randrange(2000))), rnd.choice((0, 3, 99, 1079, rnd.randrange(1200)))
+            c = b"%06x" % rnd.getrandbits(24)
+            if k < 0.70: l = b"PX %d %d %s" % (x, y, c)
+            elif k < 0.76: l = b"PX %d %d %02x" % (x, y, rnd.getrandbits(8))
+            elif k < 0.82: l = b"PX %d %d %s%02x" % (x, y, c, rnd.choice((0, 0, 255, 17)))
+            elif k < 0.86: l = b"PX %d %d %s\r" % (x, y, c.upper())
+            elif k < 0.88: l = b"PX %05d %04d %s" % (x, y, c)
+            elif k < 0.90: l = bytes(rnd.choice(b"PX 0123456789abcdefg\r") for _ in range(rnd.randrange(0, 31)))
+            elif k < 0.92: l = b"x" * rnd.randrange(32, 80)                       # overlong: discarded
+            elif k < 0.94: l = rnd.choice((b"", b"PX", b"PX 1", b"PX 1 2 3", b"PX 1 2 12345", b"PX  1 2 ffffff", b"PX 1 2 ffffff ", b"PX 1 2 gggggg", b"PY 1 2 ffffff"))
+            else: l = b"PX %d %d %s" % (x, y, c)
+            lines.append(l)
+        stream = b"\n".join(lines) + b"\n"
+        for l in lines:
+            m = re.fullmatch(rb"PX (\d+) (\d+) ([0-9a-fA-F]+)", l.replace(b"\r", b""))
+            if not m or len(m.group(3)) not in (2, 6, 8) or len(l) > 31: continue
+            v = int(m.group(3), 16)
+            if len(m.group(3)) == 8:
+                if v & 255 == 0: continue
+                v >>= 8
+            elif len(m.group(3)) == 2: v = v * 0x010101
+            pix.append((int(m.group(1)) & 0xFFFF, int(m.group(2)) & 0xFFFF, v))
+        seq = 5000
+        frames.append((0, seg(v6, sp, seq, 0, SYN, opts=bytes.fromhex("020405b401010402")))); seq += 1
+        pos = 0
+        while pos < len(stream):
+            n = rnd.choice((1, 2, 5, 31, 32, 33, 64, 100, 536, 1448, 1460, rnd.randrange(1, 1461)))
+            opts = rnd.choice((b"", b"", bytes.fromhex("0101080a0000000100000002"), bytes.fromhex("01010101")))
+            d = stream[pos:pos + n]
+            frames.append((0, seg(v6, sp, seq, 1, ACK | PSH, d, opts))); seq += len(d); pos += len(d)
+        final[sp] = seq
+    # 300 connections at once, their segments interleaved and cut inside lines: the unfinished line of every
+    # connection has to come back from the connection table
+    conns = []
+    for n in range(300):
+        v6, sp = n & 1, 42000 + 7 * n
+        lines = [b"PX %d %d %06x" % (n, k, rnd.getrandbits(24)) for k in range(8)]
+        pix += [(n, k, int(l[-6:], 16)) for k, l in enumerate(lines)]
+        stream = b"\n".join(lines) + b"\n"
+        cuts = sorted(rnd.sample(range(1, len(stream)), 5))
+        conns.append([v6, sp, 7000, [stream[i:j] for i, j in zip([0] + cuts, cuts + [len(stream)])]])
+        frames.append((0, seg(v6, sp, 7000, 0, SYN, opts=bytes.fromhex("020405b401010402")))); conns[-1][2] += 1
+    for r in range(6):
+        for c in rnd.sample(conns, len(conns)):
+            d = c[3][r]
+            frames.append((0, seg(c[0], c[1], c[2], 1, ACK | PSH, d))); c[2] += len(d)
+    for c in conns: final[c[1]] = c[2]
+    return frames, pix, final
+
+def stress_check(path):
+    frames, pix, final = stress()
+    got_p, acks, nf = [], {}, 0
+    for line in open(path):
+        t = line.split()
+        if t[0] == "P": got_p.append((int(t[1]), int(t[2]), int(t[3], 16)))
+        elif t[0] == "F":
+            g = bytes.fromhex(t[1]); nf += 1
+            tcp = g[54:] if g[12:14] == b"\x86\xdd" else g[34:]
+            acks[struct.unpack("!H", tcp[2:4])[0]] = struct.unpack("!I", tcp[8:12])[0]
+    fails = 0
+    if set(got_p) != set(pix) or canvas(got_p) != canvas(pix):      # repainted pixels are fine, see check()
+        fails += 1
+        d = sorted(set(got_p) ^ set(pix))
+        print("FAIL: pixels differ: got %d, expected %d; e.g. %s" % (len(got_p), len(pix), d[:6]))
+    if acks != final: fails += 1; print("FAIL: final acks %s, expected %s" % (acks, final))
+    if nf != len(frames): fails += 1; print("FAIL: %d reply frames for %d segments" % (nf, len(frames)))
+    print("tb_tcp stress: %d failures, %d segments, %d pixels" % (fails, len(frames), len(pix)))
+    return fails
+
+def perf():
+    """one connection, 300 full segments of nothing but pixel writes: the streaming path at its best"""
+    import random
+    rnd = random.Random(7)
+    lines = [b"PX %d %d %06x" % (rnd.randrange(1920), rnd.randrange(1080), rnd.getrandbits(24)) for _ in range(24000)]
+    stream = b"\n".join(lines) + b"\n"
+    pix = [tuple(int(v, 16 if i == 2 else 10) for i, v in enumerate(l.split()[1:])) for l in lines]
+    frames, seq = [(0, seg(0, 43000, 9000, 0, SYN, opts=bytes.fromhex("020405b401010402")))], 9001
+    for pos in range(0, len(stream), 1448):
+        d = stream[pos:pos + 1448]
+        frames.append((0, seg(0, 43000, seq, 1, ACK, d, bytes.fromhex("0101080a0000000100000002")))); seq += len(d)
+    return frames, pix, {43000: seq}, len(stream)
+
+if sys.argv[1] == "perfgen":
+    with open(sys.argv[2], "w") as f:
+        for err, fr in perf()[0]: f.write("%d %d %s\n" % (err, len(fr), " ".join("%02x" % b for b in fr)))
+elif sys.argv[1] == "perfcheck":
+    frames, pix, final, nbytes = perf()
+    got = [(int(t[1]), int(t[2]), int(t[3], 16)) for t in (l.split() for l in open(sys.argv[2])) if t[0] == "P"]
+    words = sum((len(f) + 31) // 32 for e, f in frames)
+    print("tb_tcp perf: %s, %d pixels in %d payload bytes, %d frame words" % ("pixels in order" if got == pix else "PIXELS DIFFER (%d of %d)" % (len(got), len(pix)), len(pix), nbytes, words))
+    sys.exit(0 if got == pix else 1)
+elif sys.argv[1] == "stressgen":
+    with open(sys.argv[2], "w") as f:
+        for err, fr in stress()[0]: f.write("%d %d %s\n" % (err, len(fr), " ".join("%02x" % b for b in fr)))
+elif sys.argv[1] == "stresscheck":
+    sys.exit(1 if stress_check(sys.argv[2]) else 0)
+elif sys.argv[1] == "gen":
     with open(sys.argv[2], "w") as f:
         for err, fr, e in scenario()[0]: f.write("%d %d %s\n" % (err, len(fr), " ".join("%02x" % b for b in fr)))
 elif sys.argv[1] == "chaingen":

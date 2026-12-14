@@ -464,7 +464,7 @@ endmodule
 // side was in the middle of is terminated with one eop word flagged err (flush), so the editor and MAC behind it
 // finish instead of waiting forever.
 // ---------------------------------------------------------------------------------------------------------------------
-module fw_fifo #(parameter DEPTH = 8192) (
+module fw_fifo #(parameter DEPTH = 8192, parameter AW = $clog2(DEPTH)) (
     // write side (receiving link's clock)
     input  wire         wclk, wclr, arst,            // clock, counter clear (toggle), asynchronous clear (level)
     input  wire         iv, isop, ieop, ierr,
@@ -480,13 +480,12 @@ module fw_fifo #(parameter DEPTH = 8192) (
     output wire [198:0] odesc,                      // descriptor of the frame being read
     input  wire         ordy,                       // pop
     output wire [31:0]  n_out,                      // frames read
+    output wire [AW-1:0] r_used,                    // words used, seen from the read clock (reads 0 when completely full)
     output wire [31:0]  dbg
 );
     // Whole-frame admission: a frame is written only when 512 words are free; its descriptor goes into the token FIFO with
     // the last word. The read side starts a frame only when its token is visible (a few cycles after it appears, so the
     // data words written before it are visible too) and pops the token with the frame's last word.
-    localparam  AW = $clog2(DEPTH);
-
     // ------------------------------------------------------------------
     // Write side: admission and drop tracking
     // ------------------------------------------------------------------
@@ -523,7 +522,7 @@ module fw_fifo #(parameter DEPTH = 8192) (
     dcfifo #(.lpm_width(265), .lpm_numwords(DEPTH), .lpm_widthu(AW), .lpm_showahead("ON"), .intended_device_family("Arria 10"),
              .overflow_checking("ON"), .underflow_checking("ON"), .rdsync_delaypipe(4), .wrsync_delaypipe(4), .use_eab("ON"))
     dfifo (.data({ierr, isop, ieop, ilb, id}), .wrreq(wr), .wrclk(wclk), .rdreq(ordy && ov), .rdclk(rclk), .q(rq), .rdempty(rempty), .wrfull(wfull),
-           .wrusedw(wused), .aclr(aclr), .eccstatus(), .rdfull(), .rdusedw(), .wrempty());
+           .wrusedw(wused), .aclr(aclr), .eccstatus(), .rdfull(), .rdusedw(r_used), .wrempty());
     wire [198:0] tq;
     wire         inframe_pop = ordy && ov && oeop;  // the frame's last word leaves: pop its token too
     dcfifo #(.lpm_width(199), .lpm_numwords(1024), .lpm_widthu(10), .lpm_showahead("ON"), .intended_device_family("Arria 10"),

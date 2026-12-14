@@ -2,13 +2,14 @@
 `timescale 1ns/1ps
 // End to end: a client's frames (sim/chain_in.txt from tcp_gen.py chaingen: ARP, neighbour solicitation, pixelflut-v6,
 // pingxelflut, TCP over IPv4 and IPv6) go through tx_mac -> pcs_tx -> lanes -> pcs_rx -> rx_mac into pxcore; its
-// replies come back through a second MAC/PCS chain, its PCIe writes land in a host memory model. The written
-// framebuffer words and the reply frames go to sim/chain_out.txt for tcp_gen.py chaincheck.
+// replies come back through a second MAC/PCS chain, its canvas lives in a model of the memory controller
+// (sim/ddr_model.v), and the scan-out's PCIe writes land in a host memory model. After two complete passes the
+// framebuffer words that are not black and the reply frames go to sim/chain_out.txt for tcp_gen.py chaincheck.
 module tb_chain;
-    parameter CANVAS = 0;                // back end: this bench checks the protocols with the direct back end (canvas: tb_canvas)
-    reg clk = 0, cp = 0;
+    reg clk = 0, cp = 0, uclk = 0;
     always #3.103 clk = ~clk;          // 161 MHz MAC clock (both directions)
     always #2 cp = ~cp;                // 250 MHz PCIe application clock
+    always #1.875 uclk = ~uclk;        // 266.67 MHz memory clock
 
     // one direction of the link: frame words -> tx_mac -> pcs_tx -> pcs_rx_lane x4 -> pcs_rx_align -> rx_mac -> frame words
     `define LINK(N, IV, ISOP, IEOP, IERR, ILB, ID, IRDY, FV, FSOP, FEOP, FERR, FLB, FD, AL) \
@@ -48,7 +49,20 @@ module tb_chain;
     reg          mwait = 0;
     wire [31:0]  c_v6, c_ping, c_arp, c_nd, c_rxv6, c_rxoth, c_txrep, c_rqdrop, tr_in, tr_drop, tr_lvl, tr_out, c_syn, c_tpx, c_tbytes, tt_in, tt_drop,
                  c_adrop, c_aoob, c_bdrop, c_boob, c_bursts, c_pixels, fb_dbg;
-    pxcore #(.NCONN(4), .CANVAS(CANVAS)) dut (
+    wire         amm_ready, amm_read, amm_write, amm_rdv;
+    wire [24:0]  amm_address;
+    wire [575:0] amm_rdata, amm_wdata;
+    wire [6:0]   amm_bc;
+    wire [71:0]  amm_be;
+    reg          urst_n = 0;
+    initial #40 urst_n = 1;
+    ddr_model mm (.uclk(uclk), .amm_ready(amm_ready), .amm_read(amm_read), .amm_write(amm_write), .amm_address(amm_address),
+                  .amm_readdata(amm_rdata), .amm_writedata(amm_wdata), .amm_burstcount(amm_bc), .amm_byteenable(amm_be),
+                  .amm_readdatavalid(amm_rdv));
+    wire [31:0]  c_ldrop;
+    pxcore #(.NCONN(4), .TRXDEPTH(8192), .SCAN_PERIOD(40), .LOGW(10), .THRESH(16), .EPOCHW(12)) dut (.c_ldrop(c_ldrop),
+        .ddr_cal_ok(urst_n), .uclk(uclk), .urst_n(urst_n), .amm_ready(amm_ready), .amm_read(amm_read), .amm_write(amm_write), .amm_address(amm_address),
+        .amm_readdata(amm_rdata), .amm_writedata(amm_wdata), .amm_burstcount(amm_bc), .amm_byteenable(amm_be), .amm_readdatavalid(amm_rdv),
         .rclk(clk), .tclk(clk), .coreclk(cp), .link_down(!al_c2s), .xcvr_reset(1'b0), .lclr(1'b0), .pclr(1'b0), .canvas_clr(1'b0),
         .my_mac(48'h02CA7A000002), .ip4({8'd10, 8'd0, 8'd0, 8'd1}), .my_ip6(128'h2001_0db8_0000_0000_0000_0000_0000_0001), .px_prefix(128'h2001_0db8_0000_0000_0000_0000_0000_0000), .plen_r(32'd64), .port_r(32'd1234),
         .width(16'd1920), .height(16'd1080), .resp_en(1'b1), .v6_en(1'b1), .ping_en(1'b1), .tcp_en(1'b1), .fb_en(1'b1), .prefix_chk(1'b1), .ndp_pfx(1'b1),
@@ -62,18 +76,15 @@ module tb_chain;
 
     // host memory: chunk n at 0x1_0000_0000 + n * 0x300000
     reg  [7:0]  mem [0:8388607];
-    reg         touched [0:2097151];
-    integer     left = 0, k, chunk, fi, fo, r, len, err, pos, m, b, q;
+    integer     left = 0, k, chunk, fi, fo, r, len, err, pos, m, b, q, target;
     reg  [63:0] addr, rel;
     always @(posedge cp) mwait <= ($random & 7) == 0;
     always @(posedge cp) if (mw && !mwait) begin
         if (left == 0) begin addr = ma; left = mbc; end
         rel = addr - 64'h1_0000_0000;
         chunk = rel / 64'h300000;
-        for (k = 0; k < 16; k = k + 1) if (mbe[k]) begin
+        for (k = 0; k < 16; k = k + 1) if (mbe[k])
             mem[chunk * 1048576 + (rel % 64'h300000) + k] = mwd[8*k +: 8];
-            touched[(chunk * 1048576 + (rel % 64'h300000) + k) / 4] = 1;
-        end
         addr = addr + 16;
         left = left - 1;
     end
@@ -86,7 +97,7 @@ module tb_chain;
     end
     reg [7:0] fr [0:2047];
     initial begin
-        for (m = 0; m < 2097152; m = m + 1) touched[m] = 0;
+        for (m = 0; m < 8388608; m = m + 1) mem[m] = 8'h00;
         fi = $fopen("sim/chain_in.txt", "r");
         fo = $fopen("sim/chain_out.txt", "w");
         for (m = 0; m < 8; m = m + 1) begin
@@ -94,6 +105,7 @@ module tb_chain;
             repeat (6) @(posedge cp);
         end
         wait (al_c2s && al_s2c);
+        while (fb_dbg == 0) @(posedge cp);     // the canvas clears itself first; the first scan pass starts after that
         repeat (50) @(posedge clk);
         while ($fscanf(fi, "%d %d", err, len) == 2) begin
             for (m = 0; m < len; m = m + 1) begin r = $fscanf(fi, "%h", b); fr[m] = b; end
@@ -108,11 +120,14 @@ module tb_chain;
             end
             @(negedge clk); sv = 0;
         end
-        repeat (20000) @(posedge clk);
-        for (m = 0; m < 2097152; m = m + 1) if (touched[m]) $fwrite(fo, "M %0d %02x%02x%02x%02x\n", m, mem[4*m+3], mem[4*m+2], mem[4*m+1], mem[4*m]);
+        repeat (20000) @(posedge clk);         // sweeper, epochs and the replay of the region logs
+        target = fb_dbg + 2;                // one complete pass that started after the last pixel
+        while (fb_dbg < target) @(posedge cp);
+        for (m = 0; m < 2097152; m = m + 1) if ({mem[4*m+3], mem[4*m+2], mem[4*m+1], mem[4*m]} != 32'd0) $fwrite(fo, "M %0d %02x%02x%02x%02x\n", m, mem[4*m+3], mem[4*m+2], mem[4*m+1], mem[4*m]);
         $fclose(fo);
         $display("tb_chain: v6 %0d ping %0d arp %0d nd %0d replies %0d | tcp syn %0d px %0d fifo in %0d drop %0d | pixels %0d in %0d bursts, drops %0d/%0d oob %0d/%0d",
                  c_v6, c_ping, c_arp, c_nd, c_txrep, c_syn, c_tpx, tr_in, tr_drop, c_pixels, c_bursts, c_adrop, c_bdrop, c_aoob, c_boob);
+        if (mm.fails) $display("FAIL: %0d memory model errors", mm.fails);
         $finish;
     end
 endmodule

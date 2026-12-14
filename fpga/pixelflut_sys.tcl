@@ -2,7 +2,8 @@
 # Platform Designer system for pixelflut: PCIe Gen3 x4 endpoint (1172:ca7a, subsystem 0020, BAR0 256 KB) with the
 # TXS port exported (bus-master writes into the host framebuffer, 64-bit addresses), one 4-channel Native PHY
 # (phyq = QSFP lanes at 10.3125 Gb/s, ATX PLL on Y5), sensors as bitw. Register map (32-bit registers, 16-byte stride):
-#   0x0000 leds  0x0010 magic  0x0020 uptime  0x0030 scratch  0x0040 sysid (0xCA7A0020)  0x0050 pcie status ([31] = canvas back end)
+#   0x0000 leds  0x0010 magic  0x0020 uptime  0x0030 scratch  0x0040 sysid (0xCA7A0020)  0x0050 pcie status ([31:30] = 11: canvas on the
+#          card, in DDR4; [29] DDR4 calibrated, [28] DDR4 calibration failed, [27:24] register map revision = 1)
 #   0x0180 pio_temp (TSD)  0x0200 i2c1 (bus 1 retimer/QSFP)  0x0300 i2c (bus 2 sensors)
 #   pixelflut configuration (written by tools/pixelflut.py):
 #   0x0500 pxctl   [0] ARP/ND responder  [1] pixelflut-v6  [2] pingxelflut  [3] TCP  [4] framebuffer writer
@@ -20,9 +21,9 @@
 #   counters:
 #   0x0600 pixelflut-v6 pixels  0x0610 pingxelflut pixels  0x0620 ARP requests answered  0x0630 solicitations answered
 #   0x0640 IPv6 frames seen  0x0650 other frames seen  0x0660 replies sent  0x0670 reply requests dropped (FIFO full)
-#   0x0680 / 0x0690 pixels dropped at a full pixel FIFO, connectionless (direct back end only) / TCP   0x06A0 / 0x06B0 pixels outside the canvas
-#   0x06C0 PCIe write bursts  0x06D0 pixels written into the canvas  0x06E0 scan-out passes over the canvas (with the
-#          direct back end, pxcore CANVAS = 0: pixels written to the host, and a debug word)
+#   0x0680 / 0x0690 pixels dropped at a full pixel FIFO, connectionless / TCP (always 0: the TCP engine waits)   0x06A0 / 0x06B0 pixels outside the canvas
+#   0x06C0 PCIe write bursts  0x06D0 pixels taken into the canvas logs  0x06E0 scan-out passes over the canvas
+#   0x0780 pixels dropped because their region's log was full (register map revision 1)
 #   0x06F0 TCP connections opened  0x0700 TCP pixels  0x0710 TCP payload bytes parsed
 #   0x0720 TCP reply frames queued  0x0730 TCP reply frames dropped
 #   QSFP side at 0x800 (same layout as the first registers of a bitw side):
@@ -97,7 +98,8 @@ set pios {pio_leds Output 9 85 0x000  pio_magic Input 32 0 0x010  pio_uptime Inp
           pio_width Output 32 1920 0x540  pio_height Output 32 1080 0x550  pio_port Output 32 1234 0x560  pio_plen Output 32 64 0x570
           pio_ip6a Output 32 0 0x580  pio_ip6b Output 32 0 0x590  pio_ip6c Output 32 0 0x5A0  pio_ip6d Output 32 0 0x5B0
           pio_dmalo Output 32 0 0x5C0  pio_dmahi Output 32 0 0x5D0  pio_dmaset Output 32 0 0x5E0  pio_tgen Output 32 0 0x5F0
-          pio_pfxa Output 32 0 0x740  pio_pfxb Output 32 0 0x750  pio_pfxc Output 32 0 0x760  pio_pfxd Output 32 0 0x770}
+          pio_pfxa Output 32 0 0x740  pio_pfxb Output 32 0 0x750  pio_pfxc Output 32 0 0x760  pio_pfxd Output 32 0 0x770
+          pio_ldrop Input 32 0 0x780}
 set off 0x600
 foreach r {pxv6 pxping arp nd rxv6 rxoth txrep rqdrop adrop bdrop aoob boob bursts pixels fbdbg tcpsyn tcppx tcpbytes ttin ttdrop} {
     lappend pios pio_$r Input 32 0 [format 0x%03x $off]
@@ -168,6 +170,50 @@ foreach {p rate volt} {q 10312.5 0} {
     foreach i {0 1 2 3} { add_connection pll$p.tx_serial_clk phy$p.tx_serial_clk0_ch$i }
 }
 
+# DDR4 canvas (canvas_log.v): the top-side channel, 5 x SK hynix H5AN4G6NAFR-UHC (4 Gbit x16: 15 row, 10 column, 2 bank, 1 bank group bits), 72 DQ
+# wired (9 byte lanes). Hard controller, quarter rate, DDR4-2133 timing at
+# 1066.667 MHz from the 266.667 MHz oscillator Y4; parameters as in the ddr4 project (tested reference
+# project tow3rs/catapult-v3-smartnic-re, Projects/DDR4): no ECC, so the Avalon-MM port carries all 72 data lines
+# (8 x 72 = 576 bits per word). Nothing inside this system connects to it: all its interfaces are exported.
+foreach e {emif} {
+    add_instance $e altera_emif
+    set_instance_parameter_value $e PROTOCOL_ENUM {PROTOCOL_DDR4}
+    set_instance_parameter_value $e SHORT_QSYS_INTERFACE_NAMES 1
+    set_instance_parameter_value $e PHY_DDR4_CONFIG_ENUM {CONFIG_PHY_AND_HARD_CTRL}
+    set_instance_parameter_value $e PHY_DDR4_MEM_CLK_FREQ_MHZ 1066.667
+    set_instance_parameter_value $e PHY_DDR4_DEFAULT_REF_CLK_FREQ 0
+    set_instance_parameter_value $e PHY_DDR4_USER_REF_CLK_FREQ_MHZ 266.667
+    set_instance_parameter_value $e PHY_DDR4_RATE_ENUM {RATE_QUARTER}
+    set_instance_parameter_value $e MEM_DDR4_FORMAT_ENUM {MEM_FORMAT_DISCRETE}
+    set_instance_parameter_value $e MEM_DDR4_DQ_WIDTH 72
+    set_instance_parameter_value $e MEM_DDR4_DQ_PER_DQS 8
+    set_instance_parameter_value $e MEM_DDR4_DISCRETE_CS_WIDTH 1
+    set_instance_parameter_value $e MEM_DDR4_ROW_ADDR_WIDTH 15
+    set_instance_parameter_value $e MEM_DDR4_COL_ADDR_WIDTH 10
+    set_instance_parameter_value $e MEM_DDR4_BANK_ADDR_WIDTH 2
+    set_instance_parameter_value $e MEM_DDR4_BANK_GROUP_WIDTH 1
+    set_instance_parameter_value $e MEM_DDR4_DM_EN 1
+    set_instance_parameter_value $e MEM_DDR4_READ_DBI 1
+    set_instance_parameter_value $e MEM_DDR4_ALERT_PAR_EN 1
+    set_instance_parameter_value $e MEM_DDR4_SPEEDBIN_ENUM {DDR4_SPEEDBIN_2133}
+    set_instance_parameter_value $e MEM_DDR4_TCL 15
+    set_instance_parameter_value $e MEM_DDR4_WTCL 12
+    set_instance_parameter_value $e MEM_DDR4_TDQSCK_PS 180
+    set_instance_parameter_value $e MEM_DDR4_TDVWP_UI 0.69
+    set_instance_parameter_value $e MEM_DDR4_TFAW_NS 30.0
+    set_instance_parameter_value $e MEM_DDR4_TRAS_NS 33.0
+    set_instance_parameter_value $e MEM_DDR4_TRCD_NS 14.06
+    set_instance_parameter_value $e MEM_DDR4_TRP_NS 14.06
+    set_instance_parameter_value $e MEM_DDR4_TRRD_L_CYC 7
+    set_instance_parameter_value $e MEM_DDR4_TRRD_S_CYC 6
+    set_instance_parameter_value $e MEM_DDR4_TWLH_PS 125.0
+    set_instance_parameter_value $e MEM_DDR4_TWLS_PS 125.0
+    set_instance_parameter_value $e MEM_DDR4_TWTR_L_CYC 8
+    set_instance_parameter_value $e CTRL_DDR4_ECC_EN 0
+    set_instance_parameter_value $e DIAG_DDR4_EXPORT_SEQ_AVALON_SLAVE {CAL_DEBUG_EXPORT_MODE_DISABLED}
+    set_instance_parameter_value $e DIAG_DDR4_EX_DESIGN_ISSP_EN 0
+}
+
 # clocks / resets / fabric
 add_instance cclk altera_clock_bridge
 add_connection hip.coreclkout_hip cclk.in_clk
@@ -211,7 +257,7 @@ export_if pcie_serial hip.hip_serial {conduit end}
 export_if pcie_ctrl hip.hip_ctrl {conduit end}
 export_if pcie_status hip.hip_status {conduit end}
 export_if pcie_speed hip.currentspeed {conduit end}
-# the framebuffer writer (fbwr.v) lives outside this system: it needs the TXS slave and the application clock
+# the scan-out (canvas_pcie in canvas_log.v) lives outside this system: it needs the TXS slave and the application clock
 export_if txs hip.txs {avalon slave}
 export_if coreclk cclk.out_clk {clock source}
 foreach {n dir w rv b} $pios { export_if [string range $n 4 end] $n.external_connection {conduit end} }
@@ -221,6 +267,14 @@ export_if tsd_ctl tsd.corectl {conduit end}
 export_if tsd_eoc tsd.eoc {conduit end}
 export_if tsd_rst tsd.reset {conduit end}
 export_if tsd_temp tsd.tempout {conduit end}
+export_if ddr_ref emif.pll_ref_clk {clock sink}
+export_if ddr_grst emif.global_reset_n {reset sink}
+export_if ddr_mem emif.mem {conduit end}
+export_if ddr_oct emif.oct {conduit end}
+export_if ddr_cal emif.status {conduit end}
+export_if ddr_uclk emif.emif_usr_clk {clock source}
+export_if ddr_urst emif.emif_usr_reset_n {reset source}
+export_if ddr_amm emif.ctrl_amm_0 {avalon slave}
 foreach inst {phyq pllq rstq} {
     foreach i [get_instance_interfaces $inst] {
         if {[string match "pll*" $inst] && [string equal $i "tx_serial_clk"]} continue

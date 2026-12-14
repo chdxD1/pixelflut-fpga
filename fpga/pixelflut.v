@@ -3,10 +3,10 @@
 // pixelflut.v - top level of the Pixelflut server
 // =====================================================================================================================
 //
-// A Pixelflut server on the QSFP port: every pixel that arrives is written into a canvas in block RAM (canvas.v),
-// and the canvas is copied over and over through the PCIe link into a framebuffer in host memory (8 MiB in eight
-// 1 MiB DMA chunks), where the pxfpga driver presents it as a V4L2 capture device. With CANVAS = 0 the pixels are
-// written to the host directly instead (fbwr.v). The ConnectX-4 Lx lanes are not used.
+// A Pixelflut server on the QSFP port: every pixel that arrives is written into a canvas in the card's DDR4 memory
+// (canvas_log.v), and the canvas is copied over and over through the PCIe link into a framebuffer in host memory
+// (8 MiB in eight 1 MiB DMA chunks), where the pxfpga driver presents it as a V4L2 capture device. The ConnectX-4 Lx
+// lanes and the second DDR4 channel are not used.
 //
 //   QSFP rx -> pcs_rx_lane x4 -> pcs_rx_align -> rx_mac -+-> pxrx --pixels------------------------+
 //                                                        |     \--reply requests--> pxtx -+       +-> canvas -> hip.txs
@@ -22,7 +22,7 @@
 //   Pixelflut TCP  tcpeng   the classic ASCII protocol (PX write and read / SIZE / HELP) over IPv4 and IPv6
 //
 // Clock domains: rxclk[0] (lane 0 recovered clock, 161 MHz) runs rx_mac and pxrx, txclk[0] the TCP engine, the reply
-// builder, the canvas scan and tx_mac, coreclk (PCIe application clock, 250 MHz) the PCIe write master, clk_u59 (100 MHz) the
+// builder and tx_mac, uclk (DDR4 user clock, 266.67 MHz) the canvas, coreclk (PCIe application clock, 250 MHz) the PCIe write master, clk_u59 (100 MHz) the
 // registers and housekeeping. Configuration registers are static while traffic runs and are used without
 // synchronisers; pixels and frames cross in dual-clock FIFOs.
 //
@@ -58,6 +58,25 @@ module pixelflut (
     inout  wire       sda_ch2,          // I2C bus 2: board sensors
     inout  wire       scl_ch2,
     input  wire       modprsl,          // QSFP module present (active low)
+    // DDR4, top-side channel: the canvas (reference clock Y4, 266.667 MHz)
+    input  wire        clk_y4,
+    input  wire        ddr_top_rzq,     // 240 ohm reference resistor
+    output wire        ddr_top_ck,
+    output wire        ddr_top_ck_n,
+    output wire        ddr_top_cke,
+    output wire        ddr_top_cs_n,
+    output wire        ddr_top_act_n,
+    output wire [16:0] ddr_top_a,
+    output wire [1:0]  ddr_top_ba,
+    output wire        ddr_top_bg,
+    output wire        ddr_top_par,
+    input  wire        ddr_top_alert_n,
+    output wire        ddr_top_odt,
+    output wire        ddr_top_reset_n,
+    inout  wire [8:0]  ddr_top_dqs,
+    inout  wire [8:0]  ddr_top_dqs_n,
+    inout  wire [8:0]  ddr_top_dbi_n,
+    inout  wire [71:0] ddr_top_dq,
     output wire [8:0] leds
 );
     // ------------------------------------------------------------------
@@ -70,8 +89,10 @@ module pixelflut (
     wire [3:0]  lane_act;
     wire [4:0]  ltssmstate;
     wire        dlup, derr_rpl, derr_cor_ext_rpl, derr_cor_ext_rcv;
-    localparam  CANVAS = 1;             // back end: 1 = canvas on the card + scan-out (canvas.v), 0 = direct writes (fbwr.v)
-    wire [31:0] status = {CANVAS[0], 16'd0, derr_cor_ext_rcv, derr_cor_ext_rpl, derr_rpl, dlup, ltssmstate, lane_act, currentspeed};
+    wire        ddr_cal_ok, ddr_cal_fail;   // DDR4 calibration result
+    // [31:30] = 11: canvas on the card, in DDR4 (earlier bitstreams had other back ends; the host tool reads these bits);
+    // [27:24] register map revision: 1 = with the log drop counter at 0x780
+    wire [31:0] status = {2'b11, ddr_cal_ok, ddr_cal_fail, 4'd1, 9'd0, derr_cor_ext_rcv, derr_cor_ext_rpl, derr_rpl, dlup, ltssmstate, lane_act, currentspeed};
     reg  [31:0] uptime  = 32'd0;        // seconds since configuration
     reg  [26:0] prescale = 27'd0;       // 100 MHz -> 1 Hz
     reg         sec_tick = 1'b0;        // one-cycle pulse per second (frequency counters below)
@@ -218,8 +239,14 @@ module pixelflut (
     wire [15:0]  txs_byteenable;
     wire         txs_write, txs_waitrequest;
     wire [31:0]  c_v6, c_ping, c_arp, c_nd, c_rxv6, c_rxoth, c_txrep, c_rqdrop, tr_in, tr_drop, tr_lvl, tr_out, c_syn, c_tpx, c_tbytes, tt_in, tt_drop,
-                 c_adrop, c_aoob, c_bdrop, c_boob, c_bursts, c_pixels, fb_dbg;
-    pxcore #(.NCONN(32), .CANVAS(CANVAS)) core (
+                 c_adrop, c_aoob, c_bdrop, c_boob, c_bursts, c_pixels, fb_dbg, c_ldrop;
+    wire         uclk, urst_n;                       // DDR4 user clock (266.67 MHz) and its reset
+    wire         amm_ready, amm_read, amm_write, amm_readdatavalid;  // the hard memory controller's Avalon-MM port
+    wire [24:0]  amm_address;
+    wire [575:0] amm_readdata, amm_writedata;
+    wire [6:0]   amm_burstcount;
+    wire [71:0]  amm_byteenable;
+    pxcore #(.NCONN(4096)) core (
         .rclk(rclk), .tclk(tclk), .coreclk(coreclk), .link_down(link_down), .xcvr_reset(xcvr_reset), .lclr(lctl[17]), .pclr(pclr), .canvas_clr(pxctl[9]),
         .my_mac(my_mac), .ip4(ip4), .my_ip6(my_ip6), .px_prefix(px_prefix), .plen_r(plen_r), .port_r(port_r), .width(width), .height(height),
         .resp_en(resp_en), .v6_en(v6_en), .ping_en(ping_en), .tcp_en(tcp_en), .fb_en(fb_en), .prefix_chk(prefix_chk), .ndp_pfx(ndp_pfx),
@@ -228,9 +255,12 @@ module pixelflut (
         .mv(mv), .msop(msop), .meop(meop), .merr(merr), .mlb(mlb), .md(md), .mrdy(mrdy),
         .m_address(txs_address), .m_burstcount(txs_burstcount), .m_writedata(txs_writedata), .m_byteenable(txs_byteenable),
         .m_write(txs_write), .m_waitrequest(txs_waitrequest),
+        .ddr_cal_ok(ddr_cal_ok), .uclk(uclk), .urst_n(urst_n), .amm_ready(amm_ready), .amm_read(amm_read), .amm_write(amm_write), .amm_address(amm_address),
+        .amm_readdata(amm_readdata), .amm_writedata(amm_writedata), .amm_burstcount(amm_burstcount), .amm_byteenable(amm_byteenable),
+        .amm_readdatavalid(amm_readdatavalid),
         .c_v6(c_v6), .c_ping(c_ping), .c_arp(c_arp), .c_nd(c_nd), .c_rxv6(c_rxv6), .c_rxoth(c_rxoth), .c_txrep(c_txrep), .c_rqdrop(c_rqdrop),
         .tr_in(tr_in), .tr_drop(tr_drop), .tr_lvl(tr_lvl), .tr_out(tr_out), .c_syn(c_syn), .c_tpx(c_tpx), .c_tbytes(c_tbytes), .tt_in(tt_in), .tt_drop(tt_drop),
-        .c_adrop(c_adrop), .c_aoob(c_aoob), .c_bdrop(c_bdrop), .c_boob(c_boob), .c_bursts(c_bursts), .c_pixels(c_pixels), .fb_dbg(fb_dbg));
+        .c_adrop(c_adrop), .c_aoob(c_aoob), .c_bdrop(c_bdrop), .c_boob(c_boob), .c_bursts(c_bursts), .c_pixels(c_pixels), .fb_dbg(fb_dbg), .c_ldrop(c_ldrop));
 
     // ------------------------------------------------------------------
     // Transmit MAC and PCS (tclk)
@@ -287,8 +317,19 @@ module pixelflut (
         .dmalo_export (dma_lo), .dmahi_export (dma_hi), .dmaset_export (dma_set), .tgen_export (tgen),
         .pxv6_export (c_v6), .pxping_export (c_ping), .arp_export (c_arp), .nd_export (c_nd), .rxv6_export (c_rxv6), .rxoth_export (c_rxoth),
         .txrep_export (c_txrep), .rqdrop_export (c_rqdrop), .adrop_export (c_adrop), .bdrop_export (c_bdrop), .aoob_export (c_aoob), .boob_export (c_boob),
-        .bursts_export (c_bursts), .pixels_export (c_pixels), .fbdbg_export (fb_dbg),
+        .bursts_export (c_bursts), .pixels_export (c_pixels), .fbdbg_export (fb_dbg), .ldrop_export (c_ldrop),
         .tcpsyn_export (c_syn), .tcppx_export (c_tpx), .tcpbytes_export (c_tbytes), .ttin_export (tt_in), .ttdrop_export (tt_drop),
+        // DDR4 (EMIF, hard controller): calibrates by itself after configuration
+        .ddr_ref_clk (clk_y4), .ddr_grst_reset_n (npor), .ddr_oct_oct_rzqin (ddr_top_rzq),
+        .ddr_mem_mem_ck (ddr_top_ck), .ddr_mem_mem_ck_n (ddr_top_ck_n), .ddr_mem_mem_cke (ddr_top_cke), .ddr_mem_mem_cs_n (ddr_top_cs_n),
+        .ddr_mem_mem_act_n (ddr_top_act_n), .ddr_mem_mem_a (ddr_top_a), .ddr_mem_mem_ba (ddr_top_ba), .ddr_mem_mem_bg (ddr_top_bg),
+        .ddr_mem_mem_par (ddr_top_par), .ddr_mem_mem_alert_n (ddr_top_alert_n), .ddr_mem_mem_odt (ddr_top_odt), .ddr_mem_mem_reset_n (ddr_top_reset_n),
+        .ddr_mem_mem_dqs (ddr_top_dqs), .ddr_mem_mem_dqs_n (ddr_top_dqs_n), .ddr_mem_mem_dbi_n (ddr_top_dbi_n), .ddr_mem_mem_dq (ddr_top_dq),
+        .ddr_cal_local_cal_success (ddr_cal_ok), .ddr_cal_local_cal_fail (ddr_cal_fail),
+        .ddr_uclk_clk (uclk), .ddr_urst_reset_n (urst_n),
+        .ddr_amm_waitrequest_n (amm_ready), .ddr_amm_read (amm_read), .ddr_amm_write (amm_write), .ddr_amm_address (amm_address),
+        .ddr_amm_readdata (amm_readdata), .ddr_amm_writedata (amm_writedata), .ddr_amm_burstcount (amm_burstcount),
+        .ddr_amm_byteenable (amm_byteenable), .ddr_amm_readdatavalid (amm_readdatavalid),
         // I2C masters and temperature sensor
         .i2c1_sda_in (sda_ch1), .i2c1_scl_in (scl_ch1), .i2c1_sda_oe (sda1_oe), .i2c1_scl_oe (scl1_oe),
         .i2c_sda_in (sda_ch2), .i2c_scl_in (scl_ch2), .i2c_sda_oe (sda2_oe), .i2c_scl_oe (scl2_oe),

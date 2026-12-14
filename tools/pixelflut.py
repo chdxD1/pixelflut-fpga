@@ -32,7 +32,7 @@ import argparse, ctypes, glob, ipaddress, mmap, os, sys, time
 SYSID = 0xCA7A0020
 R = dict(magic=0x10, uptime=0x20, sysid=0x40, status=0x50, temp=0x180, i2c1=0x200,
          pxctl=0x500, maclo=0x510, machi=0x520, ip4=0x530, width=0x540, height=0x550, port=0x560, plen=0x570, ip6=0x580, pfx=0x740, tgen=0x5F0,
-         pxv6=0x600, pxping=0x610, arp=0x620, nd=0x630, rxv6=0x640, rxoth=0x650, txrep=0x660, rqdrop=0x670, adrop=0x680, bdrop=0x690,
+         pxv6=0x600, pxping=0x610, arp=0x620, nd=0x630, rxv6=0x640, rxoth=0x650, txrep=0x660, rqdrop=0x670, adrop=0x680, bdrop=0x690, ldrop=0x780,
          aoob=0x6A0, boob=0x6B0, bursts=0x6C0, pixels=0x6D0, fbdbg=0x6E0, tcpsyn=0x6F0, tcppx=0x700, tcpbytes=0x710, ttin=0x720, ttdrop=0x730,
          lctl=0x800, lstat=0x810, freq=0x820, am=0x860, bad=0x8A0, blk=0x8E0, align=0x920, amg=0x930, rxf=0x940, rxcrc=0x950,
          rxctrl=0x960, rxshort=0x970, fin=0x980, fdrop=0x990, flvl=0x9A0, fout=0x9B0, txf=0x9C0, txpz=0x9D0, txg=0x9E0)
@@ -102,6 +102,13 @@ def retimer(b, rate):
 
 def mac_str(v): return ":".join(f"{(v >> (8 * k)) & 255:02x}" for k in range(5, -1, -1))
 
+def backend(pst):
+    """Back end of the bitstream from the status word: [31] canvas on the card, [30] in DDR4, [29] / [28] calibration ok / failed."""
+    if not pst >> 31: return "direct writes"
+    if not pst >> 30 & 1: return "canvas in block RAM"
+    return "canvas in DDR4 (" + ("CALIBRATION FAILED" if pst >> 28 & 1 else "calibrated" if pst >> 29 & 1 else "not calibrated") + ")"
+
+
 def status(b, dev):
     rd = b.rd
     st, al, ctl = rd(R["lstat"]), rd(R["align"]), rd(R["pxctl"])
@@ -112,7 +119,7 @@ def status(b, dev):
     for k in range(4): pfx = pfx << 32 | rd(R["pfx"] + 16 * k)
     plen = rd(R["plen"]) & 255
     temp = (rd(R["temp"]) & 0x3FF) * 693 / 1024 - 265
-    print(f"Pixelflut FPGA at {os.path.basename(dev)}: up {rd(R['uptime'])} s, PCIe Gen{pst & 3} x{pst >> 2 & 15}, {'canvas on the card' if pst >> 31 else 'direct writes'}, FPGA {temp:.0f} C, "
+    print(f"Pixelflut FPGA at {os.path.basename(dev)}: up {rd(R['uptime'])} s, PCIe Gen{pst & 3} x{pst >> 2 & 15}, {backend(pst)}, FPGA {temp:.0f} C, "
           f"driver {'pxfpga' if os.path.exists(dev + '/framebuffer') else 'not bound (no canvas memory)'}")
     print(f"  MAC {mac_str(rd(R['machi']) << 32 | rd(R['maclo']))}   IPv4 {ipaddress.IPv4Address(rd(R['ip4']))}   IPv6 {ipaddress.IPv6Address(ip6)}   "
           f"pixel prefix {ipaddress.ip_network((pfx >> (128 - plen) << (128 - plen), plen)) if plen else '::/0'} ({'on-link: NDP for the whole prefix' if ctl >> 6 & 1 else 'routed to the IPv6 address'})")
@@ -132,8 +139,9 @@ def status(b, dev):
     tg = rd(R["tgen"])
     if tg & 0x1FF: print(f"  TEST GENERATOR ON: {(tg & 0x1FF) * rd(R['freq']) / 256e6:.1f} M pixels/s, {'rows in order' if tg >> 16 & 1 else 'scattered'}")
     px, bu = rd(R["pixels"]), rd(R["bursts"])
+    ldrop = f", {rd(R['ldrop'])} at a full region log" if pst >> 24 & 15 >= 1 else ""     # register map revision 1: canvas behind region logs
     if pst >> 31:
-        print(f"  canvas on the card: pixels written {px}   scan-out passes {rd(R['fbdbg'])} ({bu} PCIe writes)   TCP pixels dropped {rd(R['bdrop'])}   "
+        print(f"  canvas on the card: pixels written {px}   scan-out passes {rd(R['fbdbg'])} ({bu} PCIe writes)   pixels dropped (FIFO full): {rd(R['adrop'])} connectionless, {rd(R['bdrop'])} TCP{ldrop}   "
               f"outside the canvas: {rd(R['aoob'])} / {rd(R['boob'])}")
     else:
         print(f"  direct writer: pixels {px} in {bu} PCIe writes ({px / bu if bu else 0:.1f} per write)   dropped (PCIe busy): {rd(R['adrop'])} connectionless, "

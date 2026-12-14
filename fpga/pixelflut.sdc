@@ -10,6 +10,9 @@ set_false_path -to [get_ports {sda_ch1 scl_ch1 sda_ch2 scl_ch2}]
 set_clock_groups -asynchronous -group [get_clocks clk_u59]
 set_clock_groups -asynchronous -group [get_clocks clk_y5]
 foreach p {phyq} { foreach i {0 1 2 3} { set_clock_groups -asynchronous -group [get_clocks "u_sys|$p|g_xcvr_native_insts\[$i\]|*"] } }
+# every clock of the DDR4 interface (reference, VCO, PHY and user clocks) forms one group: the canvas crosses to the
+# other domains in dual-clock FIFOs and with toggle synchronisers
+set_clock_groups -asynchronous -group [get_clocks {u_sys|emif*}]
 set_false_path -to [get_registers {*sync_*}]
 set_false_path -to [get_registers {*pio_lstat*}]
 set_false_path -from [get_registers {por_cnt[19]}]

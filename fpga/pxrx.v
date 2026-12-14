@@ -23,7 +23,7 @@ module pxrx (
     input  wire [127:0] my_ip6,                 // our IPv6 /128, wire order (my_ip6[127:120] = first byte)
     input  wire [127:0] px_prefix,              // the pixel prefix, wire order
     input  wire [7:0]   prefix_len,             // its length in bits (default 64)
-    input  wire [15:0]  width,                  // canvas width (unused here; fbwr bounds-checks)
+    input  wire [15:0]  width,                  // canvas width (unused here; px_idx checks the bounds)
     input  wire         resp_en, v6_en, ping_en, prefix_chk,
     input  wire         ndp_pfx,                // answer neighbour solicitations for every address in the pixel prefix (on-link
                                                 // mode); off = only for my_ip6 (the prefix is routed to the card)
