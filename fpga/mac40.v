@@ -166,6 +166,10 @@ module rx_mac (
                     b_eop = 1'b1;
                     b_lb = {3'd4 + t_at[2:0] - sh, 3'd0} + {2'd0, t_n};
                     n_inf = 1'b0;
+                end else if (t_found && t_at[2:0] == sh && t_n == 4'd0) begin // T0 right behind this word: it is the full final word
+                    b_eop = 1'b1;                                           // (else an empty final word follows and a run of
+                    b_lb = 6'd32;                                           // 64-byte frames needs 3 words per 2.75 cycles)
+                    n_inf = 1'b0;
                 end else if (t_found) begin                                 // T beyond this word: final word next cycle
                     n_ending = 1'b1;
                     n_endsh = sh;
@@ -573,10 +577,10 @@ endmodule
 //               frames to 60 bytes
 //   stage 1     running CRC over the frame (crc32_256)
 //   stage 2     FCS finalisation; the FCS is inverted for a frame flagged err so the receiver drops it
-//   builder     64-bit blocks: S block with preamble in block 0 of a fresh group, data, the final word extended by
-//               the 4 FCS bytes (up to 36 bytes), T block, then one idle group after every frame (the IPG; the PCS
-//               adds nothing, so this is the minimum gap the standard requires at the receiver)
-// The pipeline advances only while the builder is in its normal state and has a free output register (adv).
+//   builder     66-bit blocks into a queue: S block (preamble), data, the final word extended by the 4 FCS bytes
+//               (up to 36 bytes), T block, then idle blocks for an inter-frame gap of at least 12 bytes; four
+//               blocks per cycle leave as a group, so a frame starts in whichever lane is next
+// The pipeline advances while the block queue has room for one more word (adv).
 // ---------------------------------------------------------------------------------------------------------------------
 module tx_mac (
     input  wire         clk,                        // the link's tx clock
@@ -770,24 +774,26 @@ module tx_mac (
     end
 
     // ------------------------------------------------------------------
-    // Builder: words -> groups of four blocks
+    // Builder: words -> 66-bit blocks -> groups of four
     // ------------------------------------------------------------------
-    // A 32-byte word maps onto 4 blocks, but block 0 of a frame's first group is the S block (preamble), so every
-    // word is shifted up by one block: block 0 of a group carries the previous word's bytes 24..31 (`carry`),
-    // blocks 1..3 carry bytes 0..23 of the current word. The final word is extended by the FCS to tb = lb + 4
-    // bytes (up to 36):
-    //   tb <  24: the T block falls within blocks 1..3 of this group -> next state: idle group
-    //   tb >= 24: bytes 24..35 (`rem`, rtb = tb - 24 valid, 0..12) need a tail group: block 0 is a data block if
-    //             rtb >= 8 and the T block is block 1 (T0 for rtb == 8), otherwise block 0 is T_rtb
-    // Then one idle group (st 2) ends every frame; frames and PAUSE frames are counted there.
-    reg  [1:0]   st = 2'd0;                          // 0 normal, 1 tail group, 2 idle group
-    reg  [63:0]  carry = 64'd0;                      // bytes 24..31 of the previous word
-    reg  [95:0]  rem = 96'd0;                        // bytes 24..35 of the extended final word
-    reg  [5:0]   rtb = 6'd0;                         // of which valid (1..12)
+    // Every word turns into blocks that are appended to a queue: the S block before a frame's first word, the word's
+    // full 8-byte blocks, and after the final word (extended by the FCS to tb = lb + 4 bytes, up to 36) its T block
+    // with the remaining tb mod 8 bytes and the inter-frame gap: one idle block, two when the T block itself has
+    // fewer than four idle bytes, so a gap is at least 12 bytes. Four blocks leave per cycle as a group; a frame can
+    // start in any lane. Between frames a group is completed with idle blocks; inside a frame the queue always holds
+    // four blocks as long as the input delivers a word per cycle (fw sources do: frames are stored before they go).
+    // A 64-byte frame takes 11 blocks (2.75 cycles), a 1518-byte frame 193.
+    localparam QN = 16;                              // queue capacity in blocks
+    reg  [66*QN-1:0] q = {QN{IDLE}};
+    reg  [4:0]   qc = 5'd0;                          // blocks in the queue
+    reg          qopen = 1'b0;                       // the queue holds an unfinished frame (no T block yet)
     reg  [31:0]  cnt_f = 32'd0, cnt_p = 32'd0;
     reg          cur_pz = 1'b0;                      // the frame being built is a PAUSE frame
     wire         free = !gv || gpop;
-    assign adv = free && (st == 2'd0);
+    wire         emit4 = free && (qc >= 5'd4);
+    wire         emitp = free && !emit4 && !qopen && (qc != 5'd0);   // between frames: the rest plus idles
+    wire [4:0]   qrest = emit4 ? qc - 5'd4 : emitp ? 5'd0 : qc;
+    assign adv = (qrest <= QN - 7);                  // room for the largest word (4 data + T + 2 idle blocks)
     reg  [287:0] ext;                                // final word with FCS appended (36 bytes)
     reg  [5:0]   tb;                                 // valid bytes of ext (lb + 4 for the final word, else 32)
     integer      b;
@@ -799,56 +805,52 @@ module tx_mac (
         end
         tb = eop2 ? lb2 + 6'd4 : 6'd32;
     end
-    wire [65:0] blk0 = sop2 ? SBLK : {2'b01, carry};
-    // blocks 1..3 from ext bytes 0..23 with tb valid bytes
-    function [65:0] bl;
-        input [287:0] e;
-        input [5:0] t;
-        input integer i;   // i = 1..3
-        reg [5:0] lo;
-        reg [3:0] n;
-        begin
-            lo = 8 * (i - 1);
-            n = (t >= lo + 8) ? 4'd8 : (t > lo) ? (t - lo) : 4'd0;
-            bl = mkblk(e[64*(i-1) +: 64], n, eop2 && (t >= lo) && (t < lo + 8));
-        end
-    endfunction
+    // the blocks of the word in stage 2 (when it advances): nb of them, block j = nbk[66j +: 66]; position p = j - so
+    // counts from the first block after an S block: data blocks below nfull, then T, then one or two idles
+    wire [2:0]   nfull = tb[5:3] > 3'd4 ? 3'd4 : tb[5:3];          // full data blocks (tb 32..36 -> 4)
+    wire [3:0]   tn = {1'b0, tb[2:0]};                             // bytes in the T block
+    wire [2:0]   so = sop2 ? 3'd1 : 3'd0;
+    wire [3:0]   nb = so + nfull + (eop2 ? ((tn > 4'd3) ? 4'd3 : 4'd2) : 4'd0);
+    wire [65:0]  tblk = mkblk(ext[64*nfull +: 64], tn, 1'b1);
+    wire [66*7-1:0] nbk;
+    genvar gj;
+    generate for (gj = 0; gj < 7; gj = gj + 1) begin : nbsel
+        wire [2:0] pp = gj[2:0] - so;                                  // position after the S block
+        assign nbk[66*gj +: 66] = (sop2 && gj == 0) ? SBLK :
+                                  (pp < nfull)       ? {2'b01, ext[64*pp +: 64]} :
+                                  (pp == nfull)      ? tblk : IDLE;
+    end endgenerate
+    wire         app = adv && v2;                    // stage 2 holds a word that moves into the queue this cycle
+    // queue after this cycle: slot j takes the old slot j+4 (emit4), nothing (emitp) or itself, unless the append
+    // writes it (slots qrest .. qrest+nb-1 get the new blocks)
+    wire [66*QN-1:0] qs;
+    generate for (gj = 0; gj < QN; gj = gj + 1) begin : qsel
+        wire [65:0] kept = emit4 ? ((gj + 4 < QN) ? q[66*((gj + 4) % QN) +: 66] : IDLE) : emitp ? IDLE : q[66*gj +: 66];
+        wire [4:0]  k = gj[4:0] - qrest;
+        assign qs[66*gj +: 66] = (app && gj >= qrest && k < {1'b0, nb}) ? nbk[66*k[2:0] +: 66] : kept;
+    end endgenerate
     reg [2:0] sync_clr = 3'd0;
     always @(posedge clk) begin
         sync_clr <= {sync_clr[1:0], clr};
         if (gpop) gv <= 1'b0;
-        case (st)
-            2'd0: if (free && v2) begin
-                gv <= 1'b1;
-                gd <= {bl(ext, tb, 3), bl(ext, tb, 2), bl(ext, tb, 1), blk0};
-                carry <= ext[255:192];
+        if (emit4 || emitp) begin
+            gv <= 1'b1;
+            gd <= emit4 ? q[66*4-1:0] : (qc == 5'd1) ? {IDLE, IDLE, IDLE, q[65:0]} : (qc == 5'd2) ? {IDLE, IDLE, q[131:0]} : {IDLE, q[197:0]};
+        end
+        q <= qs;
+        qc <= qrest + (app ? {1'b0, nb} : 5'd0);
+        if (app) begin
+            if (sop2) begin
+                qopen <= !eop2;
                 // a PAUSE frame: ethertype 0x8808 and the reserved multicast destination 01:80:C2:00:00:01
-                if (sop2) cur_pz <= (d2[8*12 +: 16] == 16'h0888) && (d2[47:0] == 48'h0100_00C2_8001);
-                if (eop2) begin
-                    if (tb >= 6'd24) begin                                   // tb == 24: T0 opens the next group
-                        st <= 2'd1;
-                        rem <= ext[287:192];
-                        rtb <= tb - 6'd24;
-                    end else
-                        st <= 2'd2;
-                end
+                cur_pz <= (d2[8*12 +: 16] == 16'h0888) && (d2[47:0] == 48'h0100_00C2_8001);
             end
-            2'd1: if (free) begin
-                gv <= 1'b1;
-                // block 0: 8 data bytes if rtb >= 8 (then T at block 1), else T_rtb; block 1: T_(rtb-8) if rtb > 8, T0 if rtb == 8
-                gd <= {IDLE, IDLE,
-                       (rtb > 6'd8) ? mkblk({32'd0, rem[95:64]}, rtb[3:0] - 4'd8, 1'b1) : (rtb == 6'd8) ? mkblk(64'd0, 4'd0, 1'b1) : IDLE,
-                       (rtb >= 6'd8) ? {2'b01, rem[63:0]} : mkblk(rem[63:0], rtb[3:0], 1'b1)};
-                st <= 2'd2;
-            end
-            default: if (free) begin
-                gv <= 1'b1;
-                gd <= {IDLE, IDLE, IDLE, IDLE};
-                st <= 2'd0;
-                if (cur_pz) cnt_p <= cnt_p + 32'd1;
+            if (eop2) begin
+                qopen <= 1'b0;
+                if (sop2 ? ((d2[8*12 +: 16] == 16'h0888) && (d2[47:0] == 48'h0100_00C2_8001)) : cur_pz) cnt_p <= cnt_p + 32'd1;
                 else cnt_f <= cnt_f + 32'd1;
             end
-        endcase
+        end
         if (sync_clr[1] ^ sync_clr[2]) begin
             cnt_f <= 32'd0;
             cnt_p <= 32'd0;
@@ -856,5 +858,5 @@ module tx_mac (
     end
     assign n_frames = cnt_f;
     assign n_pause = cnt_p;
-    assign dbg = {hold_q, 8'd0, gv, inframe, pz_act, pz_pend, blocked, holding, st};
+    assign dbg = {hold_q, 3'd0, qc, gv, inframe, pz_act, pz_pend, blocked, holding, qopen, 1'b0};
 endmodule

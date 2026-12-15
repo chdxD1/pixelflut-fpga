@@ -158,6 +158,8 @@ sudo tools/pxgen.py --dmac 02:ca:7a:00:00:02 --smac 02:ca:7a:00:00:09 --dip4 10.
      --prefix 2001:db8:: --sip6 fd00::9 --region 0,0,1920,1080 --conns 16
 sudo tools/pxgen.py --mode tcp --syn                   # one SYN per connection
 sudo tools/pxgen.py --start --measure 5                # one pass (add --cont 1 for endless passes), rates
+sudo tools/pxgen.py --gap 2                            # idle clocks after every frame: TCP at full speed (gap 0) is
+                                                       # faster than the server's TCP engine; gap 2 = 227 M pixels/s
 sudo tools/pixelflut.py --snapshot canvas.ppm          # on the server
 sudo tools/pxgen.py --expect expected.ppm --pass 0     # compare the two files byte by byte
 ```
@@ -174,21 +176,22 @@ with a ConnectX-3 Pro as client and with a second card running the load generato
 | pixelflut-v6 | `ping` to pixel addresses; a full-screen image flooded in random order arrives bit-exact |
 | real traffic | 11.6 million packets per second from kernel pktgen (all the client can send): 69.6 million packets, none lost |
 | canvas capacity | built-in generator: 59.8 and 161 million scattered pixels per second (the generator's maximum) written, none dropped (40 GbE delivers at most 59.5 million) |
-| line-rate TCP | from the load generator on a second card over 16 connections: **221 million pixels per second (37.3 Gb/s of `PX` text) written, none dropped**, in rows and in columns order, with the scan-out running at 75 passes per second; single passes of 2,073,600 pixels bit-exact on the canvas |
-| pixelflut-v6 from hardware | from the load generator: full passes of 2,073,600 packets, every one painted, the canvas bit-exact (26 million packets per second, the generator's current limit) |
+| line-rate TCP | from the load generator on a second card over 16 connections: **227.5 million pixels per second (38.4 Gb/s of `PX` text) written, none dropped**, sustained in rows and in columns order with the scan-out running at 75 passes per second; single passes of 2,073,600 pixels bit-exact on the canvas. At 230 million (38.9 Gb/s) the TCP engine falls behind and its input FIFO starts dropping |
+| pixelflut-v6 from hardware | from the load generator: **56.8 million packets per second, every one painted**, 318 million packets without a CRC error, full passes bit-exact on the canvas (64-byte frames with a 12-byte gap: 95 % of the 59.5 million a 40G link carries) |
 | scan-out | 75 passes per second, 621 MB/s over PCIe Gen3 x4 |
 | TCP | `nc` over IPv4 and IPv6 (`PX` write and read-back, `SIZE`, `HELP`); full-screen random images over 64 connections from a Linux client at 45 million pixels per second, and from a software sender without a TCP stack over 16 connections at 140 million pixels per second (2.6 GB/s of text, the sender's maximum), every pixel counted and the canvas bit-exact |
 | V4L2 | `v4l2-ctl` streams at 60.0 frames per second, `ffmpeg -f v4l2` reads frames (`XBGR32`) |
-| timing | closed except for a few paths inside the PCIe hard IP's Avalon bridge (up to 0.56 ns, they change with the placement) and one at 1 ps; all tests above pass on this bitstream |
+| timing | closed except for single paths that change with the placement (inside the PCIe hard IP's Avalon bridge up to 0.56 ns in earlier builds, in the sequential TCP engine 0.04 ns in the current one); all tests above pass on this bitstream |
 | resources | 11 % of the ALMs, 49 % of the M20K blocks |
 
 Not done or open:
 
-- No traffic source here reaches 59.5 million packets per second for pixelflut-v6: the load generator sends 26 million
-  (it idles between frames, and its MAC starts every frame on a fresh 4-lane block group and closes it with a whole
-  idle group). The full packet rate is shown by the built-in generator and by simulation.
-- The TCP path keeps up with everything the load generator sends (221 million pixels per second, 37.3 Gb/s); its own
-  limit and the canvas ingest limit (267 million pixels per second) lie above that and are not measured.
+- pixelflut-v6 at the full 59.5 million packets per second needs gaps below 12 bytes (deficit idle count); the load
+  generator keeps every gap at 12 bytes or more and reaches 56.8 million. The server takes that without a loss; the
+  last 5 % are shown by the built-in generator and by simulation only.
+- The TCP engine handles about 227 million pixels per second of `PX` text; a client that sends faster relies on TCP
+  flow control (the load generator ignores the server's window, so it is run just below that rate).
+- The canvas ingest limit (267 million pixels per second) is not reached by either protocol on one 40G link.
 - No VLAN tags for TCP, one optional 802.1Q tag for the other protocols.
 - The board sensors on I2C bus 2 did not answer under this bitstream (the retimer on bus 1 does).
 

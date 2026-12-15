@@ -227,6 +227,21 @@ module pxgen_core #(parameter NCONN = 64) (
     wire [319:0] ip6h = {w128({pfx, px, py, pc, 8'h00}), w128(sip6), 8'h40, 8'h3B, 16'h0000, 32'h0000_0060};
     wire [431:0] hdr6 = {ip6h, eth6};
 
+    // the header of the frame after the current one, for back-to-back frames without a gap
+    wire [7:0]   conn_nx;
+    wire [31:0]  seq_nx = (conn_nx == conn) ? seq_cur + 32'd1440 : seqr[conn_nx];
+    wire [159:0] ip4n = {w32(dip4), w32(sip4), 16'h0000, 16'h0640, 16'h0040, w16(ipid + 16'd1), w16(16'd1480), 16'h0045};
+    wire [159:0] tcpn = {32'h0000_0000, 16'hFFFF, 16'h1850, 32'h0000_0000, w32(seq_nx), w16(dport), w16(sport0 + {8'd0, conn_nx})};
+    wire [431:0] hdr4n = {tcpn, ip4n, eth4};
+    wire [255:0] hdr4n0 = hdr4n[255:0];
+    wire         p_last_, p_wrap_;
+    wire [15:0]  px_n = order_col ? (p_last_ ? (p_wrap_ ? x0 : px + 16'd1) : px) : (p_last_ ? x0 : px + 16'd1);
+    wire [15:0]  py_n = order_col ? (p_last_ ? y0 : py + 16'd1) : (p_last_ ? (p_wrap_ ? y0 : py + 16'd1) : py);
+    wire [7:0]   pep_n = (p_last_ && p_wrap_) ? pep + 8'd1 : pep;
+    wire [319:0] ip6n = {w128({pfx, px_n, py_n, colour(px_n, py_n, pep_n), 8'h00}), w128(sip6), 8'h40, 8'h3B, 16'h0000, 32'h0000_0060};
+    wire [431:0] hdr6n = {ip6n, eth6};
+    wire [255:0] hdr6n0 = hdr6n[255:0];
+
     // ------------------------------------------------------------------
     // framer
     // ------------------------------------------------------------------
@@ -237,9 +252,11 @@ module pxgen_core #(parameter NCONN = 64) (
     reg  [15:0]  gcnt = 16'd0;
     reg  [7:0]   sc = 8'd0;                              // SYN: connection
     wire         take = ov && ordy;
-    wire [7:0]   conn_nx = (conn + 8'd1 >= nconn) ? 8'd0 : conn + 8'd1;
+    assign       conn_nx = (conn + 8'd1 >= nconn) ? 8'd0 : conn + 8'd1;
     wire         p_last = order_col ? (py + 16'd1 >= yend) : (px + 16'd1 >= xend);
     wire         p_wrap = order_col ? (px + 16'd1 >= xend) : (py + 16'd1 >= yend);
+    assign       p_last_ = p_last;
+    assign       p_wrap_ = p_wrap;
     // frame word k (1..45) is computed when word k-1 is taken: low bytes from the FIFO head (payload word k-1), high
     // bytes from `prev` (payload word k-2); the head is popped right then, so 45 pops for 45 payload words
     assign fpop = take && (st == SEG) && (wn <= 6'd44);
@@ -299,6 +316,10 @@ module pxgen_core #(parameter NCONN = 64) (
                         n_frames <= n_frames + 32'd1; n_pixels <= n_pixels + 32'd72;
                         seqr[conn] <= seq_cur + 32'd1440; ipid <= ipid + 16'd1; conn <= conn_nx;
                         gcnt <= gap; st <= GAP;
+                        if (gap == 16'd0 && busy && fused >= 7'd45) begin       // the next segment follows at once
+                            st <= SEG; wn <= 6'd0; seq_cur <= seq_nx;
+                            ov <= 1'b1; osop <= 1'b1; od <= hdr4n0;
+                        end
                     end
                     default: od <= {fq[79:0], prev[255:80]};
                 endcase
@@ -320,6 +341,10 @@ module pxgen_core #(parameter NCONN = 64) (
                         end
                     end
                     gcnt <= gap; st <= GAP;
+                    if (gap == 16'd0 && busy && !(p_last && p_wrap && !cont)) begin   // the next pixel follows at once
+                        st <= V6; wn <= 6'd0;
+                        ov <= 1'b1; osop <= 1'b1; od <= hdr6n0;
+                    end
                 end
             end
             GAP: begin                                   // at least one cycle: seq_cur follows the new connection here

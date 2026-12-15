@@ -53,7 +53,7 @@ the card answers NDP only for its own address and the pixel prefix is routed to 
 
 | file | module | clock | what it does |
 |---|---|---|---|
-| `pcs40.v`, `mac40.v`, `crc32_256.v` | PCS and MAC | lane clocks | soft 40GBASE-R PCS (64b/66b, alignment markers) and MAC (FCS, PAUSE), frames as 256-bit words |
+| `pcs40.v`, `mac40.v`, `crc32_256.v` | PCS and MAC | lane clocks | soft 40GBASE-R PCS (64b/66b, alignment markers) and MAC (FCS, PAUSE), frames as 256-bit words; the transmitter starts a frame in any lane with a 12-byte minimum gap (a 64-byte frame takes 2.75 clocks), the receiver takes back-to-back minimum frames |
 | `pxrx.v` | `pxrx` | RX | registers the first 128 bytes of each frame, classifies, emits one pixel or one reply request |
 | `pxtx.v` | `pxtx` | TX | builds ARP replies, neighbour advertisements and size responses, ICMPv6 checksum included |
 | `tcpeng.v` | `tcpeng` | TX | TCP server: connection table, in-order receive, a `PX` line per clock, replies |
@@ -127,4 +127,5 @@ to 161 million per second in the receive clock, to measure the canvas without a 
 | `tb_cddr` | `canvas_ddr` against a model of the memory controller (`sim/ddr_model.v`): scattered pixels from both sources, the scanned-out framebuffer compared with a reference, burst rules, read-back, clear |
 | `tb_tcp` | `tcpeng` against a scripted client (`sim/tcp_gen.py`): handshake, split commands, duplicate ACK, bad FCS, FIN, RST, checksums, IPv4 and IPv6 |
 | `tb_tcp` as `stress` | 8000 random lines in random segments (down to one byte, with TCP options) and 300 interleaved connections, pixels and ACKs compared with a reference parser |
+| `tb_mac` | `tx_mac` -> PCS -> `rx_mac` loopback with per-lane skew: random frames and PAUSE frames, then 20000 minimum frames back to back, every byte checked |
 | `tb_chain` | all protocols through PCS and MAC in both directions into `pxcore`, framebuffer contents and replies checked |
