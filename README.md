@@ -69,7 +69,8 @@ More detail, the module list and the simulation benches: [fpga/ARCHITECTURE.md](
 |---|---|---|
 | `fpga/` | Verilog, Platform Designer script (register map in its header), pin and timing constraints, iverilog testbenches | MIT |
 | `driver/` | `pxfpga` Linux kernel module: host framebuffer, V4L2 capture device, I2C adapters, FPGA temperature | GPL-2.0 |
-| `tools/` | `pixelflut.py` (configuration and status), `build.sh`, `program.sh` | MIT |
+| `fpga/pxgen/` | load generator for a second card: Pixelflut traffic at 40G line rate (see below) | MIT |
+| `tools/` | `pixelflut.py` (configuration and status), `pxgen.py` (load generator), `build.sh`, `program.sh` | MIT |
 
 ## Build and load
 
@@ -77,11 +78,13 @@ Quartus Prime Standard 25.1 with an Arria 10 GX 1150 licence. The design is comp
 
 ```
 tools/build.sh                                   # Platform Designer system + full compile, about 20 minutes
+tools/build.sh pxgen                             # the load generator (fpga/pxgen), about 15 minutes
 tools/program.sh fpga/output_files/pixelflut.sof # JTAG load through the on-board FT232H with OpenOCD, PCI rescan
 cd driver && make && sudo insmod pxfpga.ko       # program.sh loads driver/pxfpga.ko by itself when it exists
 ```
 
-The load is volatile: after a power cycle the card is back on its factory image. The QSFP retimer also forgets its
+With two cards in one host, `CATAPULT_CARD=<n> tools/program.sh ...` loads one of them; the card table it reads is
+described in the script's header. The load is volatile: after a power cycle the card is back on its factory image. The QSFP retimer also forgets its
 setting and must be put back to the 40GBASE-R lane rate.
 
 ## Configure
@@ -135,10 +138,34 @@ ffplay -f v4l2 -i /dev/video0                    # or OBS, GStreamer (v4l2src), 
 ffmpeg -f v4l2 -i /dev/video0 -frames:v 1 canvas.png
 ```
 
+## Load generator
+
+`fpga/pxgen` turns a second card of the same kind into a traffic source for the server, connected QSFP to QSFP with a
+passive cable. It generates the traffic in the FPGA, at rates no software sender reaches:
+
+- **TCP text**: N connections (up to 64), a SYN on each, then segments round robin. Every segment carries 72 lines
+  `PX xxxx yyyy rrggbb` of exactly 20 bytes (1440 bytes of payload, 1494-byte frames), as ACK+PSH in sequence. The
+  generator never looks at the answers, and its IP and TCP checksums are 0 (the server checks the Ethernet FCS).
+- **pixelflut-v6**: one 54-byte frame per pixel to `<prefix>:xxxx:yyyy:rrgg:bb00`.
+
+The pixels cover a region in rows or columns order, once or in endless passes. Their colours follow a pattern of x, y,
+a seed and the pass number, so `pxgen.py --expect` can write the image the server's canvas must show after a pass.
+
+```
+CATAPULT_CARD=2 tools/program.sh fpga/pxgen/output_files/pxgen.sof
+sudo tools/pxgen.py --retimer-rate 10.3125
+sudo tools/pxgen.py --dmac 02:ca:7a:00:00:02 --smac 02:ca:7a:00:00:09 --dip4 10.0.0.1 --sip4 10.0.0.9 --dport 1234 \
+     --prefix 2001:db8:: --sip6 fd00::9 --region 0,0,1920,1080 --conns 16
+sudo tools/pxgen.py --mode tcp --syn                   # one SYN per connection
+sudo tools/pxgen.py --start --measure 5                # one pass (add --cont 1 for endless passes), rates
+sudo tools/pixelflut.py --snapshot canvas.ppm          # on the server
+sudo tools/pxgen.py --expect expected.ppm --pass 0     # compare the two files byte by byte
+```
+
 ## Status
 
-Simulated (iverilog, `fpga/sim/run.sh`) and verified on the card with a ConnectX-3 Pro as client over a passive
-QSFP+ cable:
+Simulated (iverilog, `fpga/sim/run.sh`, `fpga/pxgen/sim/run.sh`) and verified on the card over passive QSFP+ cables,
+with a ConnectX-3 Pro as client and with a second card running the load generator:
 
 | what | result |
 |---|---|
@@ -147,6 +174,8 @@ QSFP+ cable:
 | pixelflut-v6 | `ping` to pixel addresses; a full-screen image flooded in random order arrives bit-exact |
 | real traffic | 11.6 million packets per second from kernel pktgen (all the client can send): 69.6 million packets, none lost |
 | canvas capacity | built-in generator: 59.8 and 161 million scattered pixels per second (the generator's maximum) written, none dropped (40 GbE delivers at most 59.5 million) |
+| line-rate TCP | from the load generator on a second card over 16 connections: **221 million pixels per second (37.3 Gb/s of `PX` text) written, none dropped**, in rows and in columns order, with the scan-out running at 75 passes per second; single passes of 2,073,600 pixels bit-exact on the canvas |
+| pixelflut-v6 from hardware | from the load generator: full passes of 2,073,600 packets, every one painted, the canvas bit-exact (26 million packets per second, the generator's current limit) |
 | scan-out | 75 passes per second, 621 MB/s over PCIe Gen3 x4 |
 | TCP | `nc` over IPv4 and IPv6 (`PX` write and read-back, `SIZE`, `HELP`); full-screen random images over 64 connections from a Linux client at 45 million pixels per second, and from a software sender without a TCP stack over 16 connections at 140 million pixels per second (2.6 GB/s of text, the sender's maximum), every pixel counted and the canvas bit-exact |
 | V4L2 | `v4l2-ctl` streams at 60.0 frames per second, `ffmpeg -f v4l2` reads frames (`XBGR32`) |
@@ -155,10 +184,11 @@ QSFP+ cable:
 
 Not done or open:
 
-- No traffic source here reaches 59.5 million packets per second, so the full line rate is shown by the built-in
-  generator and by simulation, not by real traffic.
-- The canvas ingest (267 million pixels per second) and the TCP engine (about 1.6 pixels per clock in simulation) are
-  not measured at their limits: no traffic source here sends fast enough.
+- No traffic source here reaches 59.5 million packets per second for pixelflut-v6: the load generator sends 26 million
+  (it idles between frames, and its MAC starts every frame on a fresh 4-lane block group and closes it with a whole
+  idle group). The full packet rate is shown by the built-in generator and by simulation.
+- The TCP path keeps up with everything the load generator sends (221 million pixels per second, 37.3 Gb/s); its own
+  limit and the canvas ingest limit (267 million pixels per second) lie above that and are not measured.
 - No VLAN tags for TCP, one optional 802.1Q tag for the other protocols.
 - The board sensors on I2C bus 2 did not answer under this bitstream (the retimer on bus 1 does).
 
